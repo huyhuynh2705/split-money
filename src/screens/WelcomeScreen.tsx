@@ -11,14 +11,17 @@ type Props = {
 
 const DEFAULT_MEMBERS = ["Huy", "Khoa", "Trường"];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAGIC_PASSWORDS = new Set(["expecto-patronum", "expecto patronum", "expectopatronum"]);
 
 type Mode = "menu" | "create";
 type CreateStep = "password" | "details";
 
+function isMagicPassword(s: string): boolean {
+  return MAGIC_PASSWORDS.has(s.trim().toLowerCase());
+}
+
 function isValidDateToken(s: string): boolean {
-  if (s.toLowerCase() === "expecto-patronum") return true;
-  if (s.toLowerCase() === "expecto patronum") return true;
-  if (s.toLowerCase() === "expectopatronum") return true;
+  if (isMagicPassword(s)) return true;
   if (!DATE_RE.test(s)) return false;
   const d = new Date(`${s}T00:00:00`);
   if (Number.isNaN(d.getTime())) return false;
@@ -34,6 +37,13 @@ function todayISO(): string {
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+// The server's soft-auth contract is a YYYY-MM-DD token; the magic passphrase is
+// a client-side convenience, so translate it to today's date before sending.
+function resolveCreateToken(input: string): string {
+  const s = input.trim();
+  return isMagicPassword(s) ? todayISO() : s;
 }
 
 function slugify(s: string): string {
@@ -149,11 +159,12 @@ export default function WelcomeScreen({ initialError, onCreateGroup }: Props) {
     setError("");
     setBusy(true);
     try {
+      const token = resolveCreateToken(createToken);
       let attempt = 0;
       let code = generatedCode;
       let suffix = codeSuffix;
       while (attempt < 5) {
-        const result = await onCreateGroup(code, buildSeed(), createToken.trim());
+        const result = await onCreateGroup(code, buildSeed(), token);
         if (result.ok) return;
         if (result.reason === "exists") {
           suffix = randomSuffix();
