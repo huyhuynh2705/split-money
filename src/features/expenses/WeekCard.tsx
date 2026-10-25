@@ -34,14 +34,13 @@ export default function WeekCard({
 
   const grouped = useMemo(() => {
     const map = new Map<string, Expense[]>();
-    for (const e of expenses) {
+    // Expenses are appended on add, so reversing puts the newest-added first within each day
+    for (const e of [...expenses].reverse()) {
       const day = getDayLabel(e.date);
       if (!map.has(day)) map.set(day, []);
       map.get(day)!.push(e);
     }
-    const arr = Array.from(map.entries()).sort((a, b) => dayLabelOrder(a[0]) - dayLabelOrder(b[0]));
-    arr.forEach(([, list]) => list.sort((a, b) => a.date.localeCompare(b.date)));
-    return arr;
+    return Array.from(map.entries()).sort((a, b) => dayLabelOrder(b[0]) - dayLabelOrder(a[0]));
   }, [expenses]);
 
   return (
