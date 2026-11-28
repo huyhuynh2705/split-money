@@ -48,7 +48,7 @@ export type GroupSync = {
   leaveGroup: () => void;
   pushNow: () => Promise<void>;
   pullNow: () => Promise<void>;
-  resolveConflictPull: () => void;
+  resolveConflictPull: () => Promise<void>;
   resolveConflictOverwrite: () => Promise<void>;
 };
 
@@ -315,7 +315,7 @@ export function useGroupSync({
       if (!/^[a-z0-9_-]{3,64}$/.test(code)) {
         return { ok: false, reason: "invalid" };
       }
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(createToken)) {
+      if (!createToken.trim()) {
         return { ok: false, reason: "unauthorized" };
       }
       setStatus("loading");
@@ -386,17 +386,29 @@ export function useGroupSync({
     await doPull(false);
   }, [doPull]);
 
-  const resolveConflictPull = useCallback(() => {
+  const resolveConflictPull = useCallback(async () => {
     if (!conflict) return;
-    if (conflict.serverData) {
-      lastPushedSnapshotRef.current = JSON.stringify(conflict.serverData);
-      applyRemoteData(conflict.serverData);
-    }
     const sess = sessionRef.current;
+    let serverData = conflict.serverData;
+    let serverEtag = conflict.serverEtag;
+    // Adopting the server etag while keeping local data would make the next push
+    // silently overwrite the other person's change, so fetch the real server copy first.
+    if (!serverData) {
+      if (!sess) return;
+      const fetched = await fetchGroup(sess.groupCode);
+      if (!fetched.ok || !fetched.data) {
+        setStatus(fetched.ok || fetched.reason !== "network" ? "error" : "offline");
+        return;
+      }
+      serverData = fetched.data;
+      serverEtag = fetched.etag;
+    }
+    lastPushedSnapshotRef.current = JSON.stringify(serverData);
+    applyRemoteData(serverData);
     if (sess) {
       updateSession({
         groupCode: sess.groupCode,
-        etag: conflict.serverEtag,
+        etag: serverEtag,
         lastSyncedAt: Date.now(),
       });
     }

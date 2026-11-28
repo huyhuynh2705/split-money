@@ -1,39 +1,36 @@
+import Icon from "../../components/Icon";
 import type { Settlement } from "../../types";
 import { formatVND } from "./settlement";
 
 type Props = {
   settlements: Settlement[];
+  currentUser?: string | null;
   emptyMessage?: string;
-  compact?: boolean;
 };
 
 export default function SettlementsList({
   settlements,
-  emptyMessage = "Tất cả đã cân bằng. Không ai nợ ai.",
+  currentUser,
+  emptyMessage = "Không ai nợ ai.",
 }: Props) {
   if (settlements.length === 0) {
-    return (
-      <div className="p-4 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-emerald-300 text-center text-sm">
-        ✅ {emptyMessage}
-      </div>
-    );
+    return <p className="py-2 text-sm text-mut">{emptyMessage}</p>;
   }
 
   return (
-    <div className="space-y-2">
-      {settlements.map((s, i) => (
-        <div
-          key={i}
-          className="flex items-center gap-2 sm:gap-3 p-3 bg-amber-500/5 border border-amber-500/20 rounded-xl hover:border-amber-500/40 transition"
-        >
-          <div className="font-semibold text-rose-300 text-sm truncate">{s.from}</div>
-          <div className="text-amber-400 text-base shrink-0">→</div>
-          <div className="font-semibold text-emerald-300 text-sm truncate">{s.to}</div>
-          <div className="ml-auto font-bold text-slate-100 font-mono text-sm sm:text-base whitespace-nowrap">
-            {formatVND(s.amount)}
-          </div>
-        </div>
-      ))}
-    </div>
+    <ul>
+      {settlements.map((s, i) => {
+        const mine = s.from === currentUser || s.to === currentUser;
+        return (
+          <li key={i} className="flex items-baseline gap-1.5 border-b border-line py-[11px] text-[15px]">
+            <span className={mine && s.from === currentUser ? "font-semibold" : ""}>{s.from}</span>
+            <Icon name="arrow-right" size={14} className="translate-y-0.5 text-mut" />
+            <span className={mine && s.to === currentUser ? "font-semibold" : ""}>{s.to}</span>
+            <span aria-hidden className="flex-1 -translate-y-1 border-b-[1.5px] border-dotted border-faint" />
+            <b className="num font-semibold">{formatVND(s.amount)}</b>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

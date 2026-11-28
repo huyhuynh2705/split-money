@@ -1,49 +1,29 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import Icon from "../components/Icon";
 import { normaliseGroupCode } from "../features/sync/api";
-import type { CreateResult } from "../features/sync/useGroupSync";
-import { parseAppData } from "../lib/storage";
+import type { CreateResult, JoinResult } from "../features/sync/useGroupSync";
+import { dropInvalidExpenses, parseAppData } from "../lib/storage";
 import type { AppData } from "../types";
 
 type Props = {
   initialError?: string | null;
   onCreateGroup: (code: string, seed: AppData, createToken: string) => Promise<CreateResult>;
+  onJoinGroup: (code: string) => Promise<JoinResult>;
 };
 
 const DEFAULT_MEMBERS = ["Huy", "Khoa", "Trường"];
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const MAGIC_PASSWORDS = new Set(["expecto-patronum", "expecto patronum", "expectopatronum"]);
+// Client-side gate for UX only; the server re-checks the same list when a group is created.
+const PASSPHRASES = ["expecto patronum", "expecto-patronum"];
 
-type Mode = "menu" | "create";
-type CreateStep = "password" | "details";
+const FEATURES = [
+  "Chạm một ngày trên lịch để ghi khoản chi, gợi ý từ những lần trước.",
+  "Tự tính ai trả ai, gợi ý số lần chuyển khoản ít nhất.",
+  "Cả nhóm cùng xem và sửa qua một link, không cần tài khoản.",
+];
 
-function isMagicPassword(s: string): boolean {
-  return MAGIC_PASSWORDS.has(s.trim().toLowerCase());
-}
-
-function isValidDateToken(s: string): boolean {
-  if (isMagicPassword(s)) return true;
-  if (!DATE_RE.test(s)) return false;
-  const d = new Date(`${s}T00:00:00`);
-  if (Number.isNaN(d.getTime())) return false;
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}` === s;
-}
-
-function todayISO(): string {
+function todayCompact(): string {
   const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-// The server's soft-auth contract is a YYYY-MM-DD token; the magic passphrase is
-// a client-side convenience, so translate it to today's date before sending.
-function resolveCreateToken(input: string): string {
-  const s = input.trim();
-  return isMagicPassword(s) ? todayISO() : s;
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
 }
 
 function slugify(s: string): string {
@@ -65,9 +45,8 @@ function randomSuffix(): string {
 }
 
 function buildGroupCode(members: string[], suffix: string): string {
-  const today = todayISO().replace(/-/g, "");
-  const slugs = members.map(slugify).filter(Boolean);
-  const memberPart = slugs.join("-");
+  const today = todayCompact();
+  const memberPart = members.map(slugify).filter(Boolean).join("-");
   let base = memberPart ? `${memberPart}-${today}-${suffix}` : `group-${today}-${suffix}`;
   if (base.length > 64) {
     const reserved = `-${today}-${suffix}`.length;
@@ -78,334 +57,310 @@ function buildGroupCode(members: string[], suffix: string): string {
   return normaliseGroupCode(base) ?? `group-${today}-${suffix}`;
 }
 
-export default function WelcomeScreen({ initialError, onCreateGroup }: Props) {
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [error, setError] = useState<string>(initialError ?? "");
-  const [mode, setMode] = useState<Mode>("menu");
-  const [createStep, setCreateStep] = useState<CreateStep>("password");
+// Accept either a bare code or a pasted invite link (…?group=<code>).
+function extractGroupCode(raw: string): string | null {
+  const text = raw.trim();
+  try {
+    const fromUrl = new URL(text).searchParams.get("group");
+    if (fromUrl) return normaliseGroupCode(fromUrl);
+  } catch {
+    // not a URL
+  }
+  return normaliseGroupCode(text);
+}
 
+export default function WelcomeScreen({ initialError, onCreateGroup, onJoinGroup }: Props) {
+  const fileRef = useRef<HTMLInputElement>(null);
   const [members, setMembers] = useState<string[]>(DEFAULT_MEMBERS);
   const [memberDraft, setMemberDraft] = useState("");
-
-  const [createToken, setCreateToken] = useState<string>("");
+  const [password, setPassword] = useState("");
+  const [unlocked, setUnlocked] = useState(false);
+  const [gateError, setGateError] = useState("");
   const [seedFromFile, setSeedFromFile] = useState<AppData | null>(null);
-  const [codeSuffix, setCodeSuffix] = useState<string>(() => randomSuffix());
+  const [createError, setCreateError] = useState("");
 
-  const [busy, setBusy] = useState(false);
+  const [joinCode, setJoinCode] = useState("");
+  const [joinError, setJoinError] = useState(initialError ?? "");
 
-  const generatedCode = useMemo(() => buildGroupCode(members, codeSuffix), [members, codeSuffix]);
+  const [busy, setBusy] = useState<"create" | "join" | null>(null);
 
   useEffect(() => {
-    if (initialError) setError(initialError);
+    if (initialError) setJoinError(initialError);
   }, [initialError]);
 
-  const resetCreateFlow = () => {
-    setCreateStep("password");
-    setCreateToken("");
-    setSeedFromFile(null);
-    setError("");
-  };
-
   const handleFile = async (file: File) => {
-    setError("");
+    setCreateError("");
     try {
-      const text = await file.text();
-      const data = parseAppData(text);
+      const { data, dropped } = dropInvalidExpenses(parseAppData(await file.text()));
       setSeedFromFile(data);
       if (data.members.length > 0) setMembers(data.members);
-      setCodeSuffix(randomSuffix());
+      if (dropped > 0) setCreateError(`Đã bỏ qua ${dropped} khoản chi lỗi (thiếu ngày hoặc số tiền) trong file.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Không đọc được file");
+      setCreateError(err instanceof Error ? err.message : "Không đọc được file.");
     }
   };
 
   const addMember = () => {
     const name = memberDraft.trim();
     if (!name) return;
-    if (members.includes(name)) return;
-    setMembers((prev) => [...prev, name]);
-    setMemberDraft("");
-  };
-
-  const removeMember = (m: string) => {
-    setMembers((prev) => prev.filter((x) => x !== m));
-  };
-
-  const buildSeed = (): AppData => {
-    if (seedFromFile) {
-      return {
-        ...seedFromFile,
-        members: members.length > 0 ? members : seedFromFile.members,
-      };
-    }
-    return { members, expenses: [], doneWeeks: [] };
-  };
-
-  const submitPasswordGate = () => {
-    const token = createToken.trim();
-    if (!isValidDateToken(token)) {
-      setError("Mật khẩu không đúng.");
+    if (members.includes(name)) {
+      setCreateError(`"${name}" đã có trong danh sách.`);
       return;
     }
-    setError("");
-    setCreateStep("details");
+    setMembers((prev) => [...prev, name]);
+    setMemberDraft("");
+    setCreateError("");
   };
 
   const tryCreate = async () => {
-    if (members.length < 2 && !seedFromFile) {
-      setError("Cần ít nhất 2 thành viên để bắt đầu.");
+    if (members.length < 2) {
+      setCreateError("Cần ít nhất 2 thành viên.");
       return;
     }
-    setError("");
-    setBusy(true);
+    setCreateError("");
+    setBusy("create");
     try {
-      const token = resolveCreateToken(createToken);
-      let attempt = 0;
-      let code = generatedCode;
-      let suffix = codeSuffix;
-      while (attempt < 5) {
-        const result = await onCreateGroup(code, buildSeed(), token);
+      const seed: AppData = seedFromFile ? { ...seedFromFile, members } : { members, expenses: [], doneWeeks: [] };
+      const token = password.trim().toLowerCase();
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const result = await onCreateGroup(buildGroupCode(members, randomSuffix()), seed, token);
         if (result.ok) return;
-        if (result.reason === "exists") {
-          suffix = randomSuffix();
-          code = buildGroupCode(members, suffix);
-          attempt++;
-          continue;
-        }
-        if (result.reason === "unauthorized") {
-          setError("Mật khẩu không đúng.");
-          setCreateStep("password");
-          setCreateToken("");
-          return;
-        }
-        if (result.reason === "invalid") {
-          setError("Mã nhóm tự sinh không hợp lệ, vui lòng thử lại.");
-          setCodeSuffix(randomSuffix());
-          return;
-        }
-        if (result.reason === "network") {
-          setError("Không kết nối được. Kiểm tra mạng và thử lại.");
-          return;
-        }
-        setError(result.message ? `Lỗi server: ${result.message}` : "Server lỗi, thử lại sau.");
+        if (result.reason === "exists") continue;
+        if (result.reason === "unauthorized") setCreateError("Mật khẩu không đúng.");
+        else if (result.reason === "network") setCreateError("Không kết nối được. Kiểm tra mạng và thử lại.");
+        else if (result.reason === "invalid") setCreateError("Mã nhóm tự sinh không hợp lệ, thử lại.");
+        else setCreateError(result.message ? `Lỗi server: ${result.message}` : "Server lỗi, thử lại sau.");
         return;
       }
-      setError("Không tìm được mã nhóm khả dụng, vui lòng thử lại.");
+      setCreateError("Không tìm được mã nhóm khả dụng, thử lại.");
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const inputBase =
-    "w-full px-3 py-2.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/60 focus:border-indigo-500/60 transition";
+  const unlock = () => {
+    if (!PASSPHRASES.includes(password.trim().toLowerCase())) {
+      setGateError("Mật khẩu không đúng.");
+      return;
+    }
+    setGateError("");
+    setUnlocked(true);
+  };
 
-  return (
-    <div className="min-h-full flex items-center justify-center p-4 sm:p-6 bg-slate-950 text-slate-200 relative overflow-hidden">
-      {/* Ambient backdrop */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 opacity-70"
-        style={{
-          background:
-            "radial-gradient(800px 500px at 20% 10%, rgba(99,102,241,0.25), transparent 60%), radial-gradient(700px 400px at 90% 90%, rgba(56,189,248,0.15), transparent 60%)",
-        }}
-      />
+  const tryJoin = async () => {
+    const code = extractGroupCode(joinCode);
+    if (!code) {
+      setJoinError("Mã nhóm gồm 3–64 ký tự: chữ thường, số, dấu - hoặc _.");
+      return;
+    }
+    setJoinError("");
+    setBusy("join");
+    try {
+      const result = await onJoinGroup(code);
+      if (result.ok) return;
+      if (result.reason === "not_found") setJoinError(`Không tìm thấy nhóm "${code}".`);
+      else if (result.reason === "network") setJoinError("Không kết nối được. Kiểm tra mạng và thử lại.");
+      else if (result.reason === "invalid") setJoinError("Mã nhóm không hợp lệ.");
+      else setJoinError(result.message ? `Lỗi server: ${result.message}` : "Server lỗi, thử lại sau.");
+    } finally {
+      setBusy(null);
+    }
+  };
 
-      <div className="relative w-full max-w-xl bg-slate-900/80 backdrop-blur-md border border-slate-700/80 rounded-2xl sm:rounded-3xl shadow-2xl shadow-black/40 p-6 sm:p-8">
-        <div className="text-center mb-7 sm:mb-8">
-          <div className="inline-flex items-center justify-center w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-linear-to-br from-indigo-500/20 to-sky-500/20 border border-indigo-500/30 text-4xl sm:text-5xl mb-3 shadow-lg shadow-indigo-500/20">
-            💰
-          </div>
-          <h1 className="text-2xl sm:text-3xl font-bold bg-linear-to-r from-indigo-300 to-sky-300 bg-clip-text text-transparent">
-            Chia Tiền Đi
-          </h1>
-          <p className="text-slate-400 mt-2 text-sm sm:text-base">Quản lý chi tiêu nhóm dễ dàng, không cần tài khoản</p>
-        </div>
+  const enter = (fn: () => void) => (e: KeyboardEvent) => {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      fn();
+    }
+  };
 
-        {mode === "menu" && (
-          <div className="space-y-3">
-            <button
-              onClick={() => {
-                resetCreateFlow();
-                setMode("create");
-              }}
-              className="w-full py-4 px-6 bg-linear-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white rounded-xl font-semibold shadow-lg shadow-indigo-500/30 transition active:scale-[0.99]"
-            >
-              ✨ Tạo nhóm mới
-            </button>
-          </div>
-        )}
+  const lineInput =
+    "h-11 w-full border-b-[1.5px] border-ink bg-transparent text-base outline-none placeholder:text-faint disabled:opacity-50";
 
-        {mode === "create" && createStep === "password" && (
-          <div className="space-y-4">
-            <div>
-              <label htmlFor="create-token" className="block text-sm font-medium text-slate-300 mb-2">
-                Mật khẩu
-              </label>
+  if (!unlocked) {
+    return (
+      <div className="min-h-full bg-paper text-ink">
+        <div className="mx-auto max-w-[480px] px-[18px] pb-12 pt-14">
+          <h1 className="font-serif text-[44px] font-semibold leading-none tracking-tight">Chia Tiền Đi</h1>
+          <p className="mt-3 text-base text-mut">Sổ chi tiêu chung cho nhóm bạn.</p>
+
+          <ol className="mt-8 border-t-[1.5px] border-ink">
+            {FEATURES.map((f, i) => (
+              <li key={f} className="flex gap-4 border-b border-line py-3.5 text-[15px] leading-snug">
+                <span className="num w-5 shrink-0 font-serif text-lg font-semibold text-acc">{i + 1}</span>
+                <span>{f}</span>
+              </li>
+            ))}
+          </ol>
+
+          <section className="mt-9">
+            <h2 className="font-serif text-[21px] font-semibold">Tạo nhóm mới</h2>
+            <label htmlFor="gate-password" className="mb-1.5 mt-0.5 block text-[13px] text-mut">
+              Nhập mật khẩu để tạo nhóm.
+            </label>
+            <div className="flex gap-2">
               <input
-                id="create-token"
+                id="gate-password"
                 type="password"
-                value={createToken}
-                onChange={(e) => setCreateToken(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") submitPasswordGate();
-                }}
-                className={inputBase}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={enter(unlock)}
                 autoComplete="off"
                 spellCheck={false}
-                autoFocus
-                disabled={busy}
+                className={lineInput}
               />
-            </div>
-
-            <div className="flex gap-3 pt-2">
               <button
-                onClick={() => {
-                  setMode("menu");
-                  resetCreateFlow();
-                }}
-                className="flex-1 py-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg font-medium transition"
-                disabled={busy}
+                type="button"
+                onClick={unlock}
+                disabled={!password.trim()}
+                className="h-11 shrink-0 rounded-full bg-ink px-5 text-sm font-semibold text-paper disabled:opacity-40"
               >
-                Quay lại
-              </button>
-              <button
-                onClick={submitPasswordGate}
-                className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold disabled:opacity-50 disabled:cursor-not-allowed shadow-lg shadow-indigo-500/20 transition active:scale-[0.99]"
-                disabled={busy || !createToken}
-              >
-                Tiếp tục
+                Tiếp
               </button>
             </div>
-          </div>
-        )}
-
-        {mode === "create" && createStep === "details" && (
-          <div className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-slate-300 mb-2">Thành viên</label>
-              <div className="flex flex-wrap gap-2 mb-3">
-                {members.map((m) => (
-                  <span
-                    key={m}
-                    className="inline-flex items-center gap-1 px-3 py-1 bg-indigo-500/15 text-indigo-200 border border-indigo-500/30 rounded-full text-sm"
-                  >
-                    {m}
-                    <button
-                      onClick={() => removeMember(m)}
-                      className="text-indigo-400 hover:text-indigo-200 ml-1"
-                      aria-label={`Xóa ${m}`}
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <input
-                  value={memberDraft}
-                  onChange={(e) => setMemberDraft(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && addMember()}
-                  placeholder="Thêm thành viên..."
-                  className={`flex-1 ${inputBase}`}
-                  disabled={busy}
-                />
-                <button
-                  onClick={addMember}
-                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg font-medium transition"
-                  disabled={busy}
-                >
-                  Thêm
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-300 mb-2">Dữ liệu khởi đầu (tuỳ chọn)</label>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => fileRef.current?.click()}
-                  className="px-3 py-2 text-sm bg-slate-800 border border-slate-700 text-slate-200 rounded-lg font-medium hover:bg-slate-700 transition"
-                  disabled={busy}
-                >
-                  📂 Tải file JSON
-                </button>
-                {seedFromFile && (
-                  <span className="text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-full px-3 py-1">
-                    Đã chọn file ({seedFromFile.expenses.length} chi tiêu)
-                    <button
-                      onClick={() => setSeedFromFile(null)}
-                      className="ml-2 text-emerald-400 hover:text-emerald-200"
-                    >
-                      ×
-                    </button>
-                  </span>
-                )}
-              </div>
-              <input
-                ref={fileRef}
-                type="file"
-                accept="application/json,.json"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void handleFile(f);
-                  e.target.value = "";
-                }}
-              />
-              <p className="text-xs text-slate-500 mt-2">
-                Hỗ trợ định dạng mới (split-money.json) hoặc cũ (week.json). Bỏ qua nếu muốn bắt đầu trống.
+            {gateError && (
+              <p role="alert" className="mt-3 text-sm text-acc">
+                {gateError}
               </p>
+            )}
+          </section>
+          <section className="mt-9 border-t border-line pt-4">
+            <h2 className="font-serif text-[21px] font-semibold">Đã có nhóm?</h2>
+            <p className="mt-0.5 text-[13px] text-mut">Dán mã nhóm hoặc link mời.</p>
+            <div className="mt-3 flex gap-2">
+              <input
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value)}
+                onKeyDown={enter(() => void tryJoin())}
+                placeholder="vd: huy-khoa-20261128-ab12"
+                aria-label="Mã nhóm"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                disabled={busy !== null}
+                className={lineInput}
+              />
+              <button
+                type="button"
+                onClick={() => void tryJoin()}
+                disabled={busy !== null || !joinCode.trim()}
+                className="h-11 shrink-0 rounded-full bg-ink px-5 text-sm font-semibold text-paper disabled:opacity-40"
+              >
+                {busy === "join" ? "Đang vào…" : "Vào"}
+              </button>
             </div>
+            {joinError && (
+              <p role="alert" className="mt-3 text-sm text-acc">
+                {joinError}
+              </p>
+            )}
+          </section>
+        </div>
+      </div>
+    );
+  }
 
-            <div className="bg-slate-800/60 border border-slate-700 rounded-lg p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs text-slate-400 mb-1">Mã nhóm (tự sinh, dùng để chia sẻ)</div>
-                  <div className="font-mono text-sm text-indigo-200 truncate" title={generatedCode}>
-                    {generatedCode}
-                  </div>
-                </div>
+  return (
+    <div className="min-h-full bg-paper text-ink">
+      <div className="mx-auto max-w-[480px] px-[18px] pb-12 pt-4">
+        <button
+          type="button"
+          onClick={() => setUnlocked(false)}
+          disabled={busy !== null}
+          className="-ml-2 flex h-10 items-center gap-1 px-2 text-sm text-mut"
+        >
+          <Icon name="chevron-left" size={18} /> Quay lại
+        </button>
+        <h1 className="mt-4 font-serif text-[40px] font-semibold leading-none tracking-tight">Chia Tiền Đi</h1>
+
+        <section className="mt-9 border-t-[1.5px] border-ink pt-4">
+          <h2 className="font-serif text-[21px] font-semibold">Tạo nhóm mới</h2>
+
+          <span className="mb-1.5 mt-4 block text-[12.5px] text-mut">Thành viên</span>
+          <ul className="flex flex-wrap gap-1.5">
+            {members.map((m) => (
+              <li key={m} className="flex h-9 items-center gap-1 rounded-full bg-chip pl-3 pr-1 text-sm">
+                {m}
                 <button
                   type="button"
-                  onClick={() => setCodeSuffix(randomSuffix())}
-                  className="px-2 py-1 text-xs bg-slate-900 border border-slate-700 text-slate-300 rounded hover:bg-slate-800 transition shrink-0"
-                  disabled={busy}
-                  title="Sinh lại mã"
+                  onClick={() => setMembers((prev) => prev.filter((x) => x !== m))}
+                  aria-label={`Bỏ ${m}`}
+                  disabled={busy !== null}
+                  className="grid size-7 place-items-center rounded-full text-mut"
                 >
-                  🔄
+                  <Icon name="x" size={14} />
                 </button>
-              </div>
-            </div>
-
-            <div className="flex gap-3 pt-2">
-              <button
-                onClick={() => {
-                  setMode("menu");
-                  resetCreateFlow();
-                }}
-                className="flex-1 py-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg font-medium transition"
-                disabled={busy}
-              >
-                Quay lại
-              </button>
-              <button
-                onClick={() => void tryCreate()}
-                className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold disabled:opacity-50 disabled:cursor-not-allowed shadow-lg shadow-indigo-500/20 transition active:scale-[0.99]"
-                disabled={busy}
-              >
-                {busy ? "Đang tạo..." : "Tạo nhóm"}
-              </button>
-            </div>
+              </li>
+            ))}
+          </ul>
+          <div className="mt-2 flex gap-2">
+            <input
+              value={memberDraft}
+              onChange={(e) => setMemberDraft(e.target.value)}
+              onKeyDown={enter(addMember)}
+              placeholder="Thêm thành viên"
+              aria-label="Thêm thành viên"
+              disabled={busy !== null}
+              className={lineInput}
+            />
+            <button
+              type="button"
+              onClick={addMember}
+              disabled={busy !== null}
+              className="h-11 shrink-0 rounded-full border border-line px-4 text-sm font-semibold"
+            >
+              Thêm
+            </button>
           </div>
-        )}
 
-        {error && (
-          <div className="mt-4 p-3 bg-rose-500/10 border border-rose-500/30 text-rose-300 rounded-lg text-sm">
-            {error}
+          {createError && (
+            <p role="alert" className="mt-3 text-sm text-acc">
+              {createError}
+            </p>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void tryCreate()}
+            disabled={busy !== null}
+            className="mt-5 h-[54px] w-full rounded-[14px] bg-ink text-base font-semibold text-paper disabled:opacity-50"
+          >
+            {busy === "create" ? "Đang tạo…" : "Tạo nhóm"}
+          </button>
+
+          <div className="mt-3 flex min-h-10 items-center gap-2 text-sm text-mut">
+            {seedFromFile ? (
+              <>
+                <Icon name="file" size={16} />
+                <span className="flex-1">Dùng dữ liệu từ file · {seedFromFile.expenses.length} khoản chi</span>
+                <button type="button" onClick={() => setSeedFromFile(null)} className="h-10 px-2 font-medium text-ink">
+                  Bỏ
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                disabled={busy !== null}
+                className="flex h-10 items-center gap-2"
+              >
+                <Icon name="file" size={16} />
+                Nhập dữ liệu từ file JSON
+              </button>
+            )}
           </div>
-        )}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleFile(f);
+              e.target.value = "";
+            }}
+          />
+        </section>
       </div>
     </div>
   );
