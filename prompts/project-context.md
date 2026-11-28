@@ -27,20 +27,32 @@ src/
   main.tsx                          // React entry
   App.tsx                           // root: bootstrap từ URL ?group=, route Welcome ↔ Dashboard
   types.ts                          // AppData, Expense, Balance, Settlement
-  index.css                         // tailwind import
+  index.css                         // tailwind import, @font-face (font tự host), design tokens @theme
+  assets/fonts/                     // woff2 Fraunces + Be Vietnam Pro (latin + vietnamese) + license OFL
+  components/
+    Icon.tsx                        // bộ icon SVG stroke duy nhất của app
+    Sheet.tsx                       // bottom sheet (scrim, Escape, bám visualViewport cho bàn phím iOS) + SheetHeader
+    ChoiceChip.tsx                  // chip chọn (người chi, chia cho…)
   lib/
-    storage.ts                      // parseAppData (validate + migrate legacy), downloadAppData, newId
+    storage.ts                      // parseAppData (validate + migrate legacy, lọc khoản hỏng), downloadAppData, newId
   features/
+    calendar/
+      MonthCalendar.tsx             // lịch tháng: row = tuần ISO, tổng nhỏ mỗi ngày, cột "tuần" bên phải
     expenses/
-      ExpenseModal.tsx              // form thêm/sửa chi tiêu
-      WeekCard.tsx                  // 1 tuần = 1 card xếp theo ISO week
-      week.ts                       // getWeekKey, getISOWeek, formatDateISO, compareWeekKeys
+      DaySheet.tsx                  // sheet của 1 ngày: danh sách + công tắc cách nhập + chặn tuần đã chốt
+      QuickEntry.tsx                // "Nhập nhanh": chọn khoản cũ hoặc gõ "ăn trưa 180"
+      FullEntryForm.tsx             // "Đủ trường": Ai chi → Số tiền → Chia cho → Ghi chú (autocomplete)
+      draft.ts                      // kiểu Draft + helper (toggleShare, splitLabel…)
+      suggestions.ts                // gợi ý số tiền/ghi chú/mẫu khoản cũ, parseQuickLine, normalize bỏ dấu
+      week.ts                       // getWeekKey, getISOWeek, getMonthGrid, formatWeekRange, formatDayTitle…
     balances/
+      HeroBalance.tsx               // "Bạn đang được nhận / cần trả" đầu trang
+      WeekSheet.tsx                 // sheet 1 tuần: tổng, ai trả ai, số dư, chốt / mở lại
       BalancesSummary.tsx
       SettlementsList.tsx
-      settlement.ts                 // computeBalances, computeSettlements (greedy 2-pointer), formatVND
+      settlement.ts                 // computeBalances, computeSettlements (greedy 2-pointer), formatVND, formatShort
     members/
-      MembersModal.tsx              // CRUD danh sách thành viên
+      MembersModal.tsx              // sheet CRUD danh sách thành viên
     sync/
       api.ts                        // fetchGroup / pushGroup / pushWithRetry / GROUP_CODE_RE
       useGroupSync.ts               // hook quản lý toàn bộ vòng đời sync (state machine)
@@ -92,7 +104,7 @@ Một function duy nhất, route theo method:
 - `GET /.netlify/functions/data?group=<code>` — trả `{ data, etag } | { data: null, etag: null }`. Hỗ trợ `If-None-Match` → 304.
 - `PUT /.netlify/functions/data?group=<code>` — body là `AppData` JSON.
   - Có `If-Match` → optimistic concurrency, mismatch → 409 kèm body `{ etag: currentEtag }`.
-  - Không có `If-Match` + blob chưa tồn tại → cần header `X-Create-Token: YYYY-MM-DD` (date hôm nay theo UTC, validate bằng `new Date().toISOString().slice(0,10)`). Đây là "soft auth" để chống tạo loạn nhóm rác. Nếu thiếu/sai → 403.
+  - Không có `If-Match` + blob chưa tồn tại → cần header `X-Create-Token` = mật khẩu tạo nhóm (đã `encodeURIComponent`). Server decode, `trim().toLowerCase()` rồi so với `["expecto patronum", "expecto-patronum"]`. Đây là "soft auth" để chống tạo loạn nhóm rác. Nếu thiếu/sai → 403. Mock dev (`dev/mockNetlifyData.ts`) dùng cùng logic — sửa thì sửa cả hai.
   - Không có `If-Match` + blob đã tồn tại → ghi đè (force overwrite).
 - `DELETE /.netlify/functions/data?group=<code>` — xoá blob.
 - `OPTIONS` — CORS preflight.
@@ -120,7 +132,7 @@ Một function duy nhất, route theo method:
 - **Conflict**: PUT 409 → fetch server state → set `conflict: { serverEtag, serverData }`. UI hiện modal cho user chọn pull (mất diff local) hoặc overwrite (force PUT không If-Match).
 - **Online tracking**: `online`/`offline` window events; flush pending push khi online lại.
 
-**`identity.ts`**: per-group "tôi là ai" — lưu key `split-money:identity:<groupCode>` ở localStorage. Đây là thứ duy nhất còn lưu localStorage.
+**`identity.ts`**: per-group — key `split-money:identity:<groupCode>` ở localStorage, giá trị JSON `{ member, entryMode }` (`entryMode`: `"quick" | "form"`, cách nhập user chọn). Bản cũ lưu chuỗi tên trần → vẫn đọc được (chỉ coi là JSON khi parse ra object có `member`). Đây là thứ duy nhất còn lưu localStorage.
 
 ### Bootstrap flow (`App.tsx`)
 1. Đọc `?group=<code>` từ URL khi mount. Nếu có → `sync.joinGroup(invite)` (bootstrapping spinner).
@@ -130,12 +142,15 @@ Một function duy nhất, route theo method:
 
 ## 6. UI conventions
 
-- **Ngôn ngữ**: tất cả copy là **tiếng Việt**. Không dịch sang English. Emoji được dùng nhiều (👥 🚪 ⬇ 🔄 ⬆ 🔗 ➕ 💰 🟢 🟡 🔴 ⚠️ ⏳).
-- **Tailwind**: utility classes only, không có CSS module/styled-components. Color palette chính: `slate-*`, `indigo-*`, `emerald-*` (success/download), `red-*`/`amber-*` (warn/destructive).
-- **Layout dashboard**: header sticky top với `max-w-5xl mx-auto`. Responsive breakpoint chính `sm:` (640px). Header có 1 menu thống nhất — desktop hiện thêm nút "Thành viên" ở ngoài, mobile gom hết vào menu.
-- **Modal pattern**: fixed overlay `bg-slate-900/60`, content card `bg-white rounded-xl shadow-xl`. Đóng bằng click ngoài hoặc nút.
-- **Confirm destructive action**: dùng `confirm()` native; message tiếng Việt, nói rõ hệ quả.
-- **Format tiền**: `formatVND(n)` ở `settlement.ts` — dùng `Intl.NumberFormat('vi-VN')` rồi append `"k"` (đơn vị nghìn).
+- **Ngôn ngữ**: tất cả copy là **tiếng Việt**. Không dịch sang English. **Không dùng emoji** làm icon — dùng `components/Icon.tsx` (thêm path vào đó nếu cần icon mới).
+- **Style "sổ tay"**: nền giấy, 1 màu nhấn. Token trong `index.css` `@theme`: `paper` (nền), `sheet` (nền sheet), `chip`, `line` (đường kẻ), `faint`, `mut` (chữ phụ), `ink` (chữ chính / nút chính), `acc` (đỏ son: nhấn, phải trả, lỗi), `pos` (xanh: được nhận, đã chốt), `warn`. Không gradient, không glow, không backdrop-blur, không label uppercase tracking.
+- **Font**: `font-serif` (Fraunces) cho tiêu đề và số tiền lớn; `font-sans` (Be Vietnam Pro) cho chữ. Số tiền dùng utility `num` (tabular-nums). Font tự host trong `src/assets/fonts`, không gọi Google Fonts.
+- **Mobile first**: nội dung là 1 cột `max-w-[480px] mx-auto`; desktop chỉ căn giữa cột đó. Tap target ≥ 40px.
+- **Overlay**: dùng `Sheet` (bottom sheet) cho mọi dialog — không làm modal giữa màn hình. Sheet không truyền `onClose` = không đóng được (identity, conflict).
+- **Luồng nhập**: chạm ngày trên lịch → `DaySheet`. Hai cách nhập (nhớ theo identity record): Nhập nhanh (mẫu khoản cũ / 1 dòng "ghi chú số tiền") và Đủ trường. Gợi ý là danh sách autocomplete đặt **phía trên** ô nhập (bàn phím không che), lọc không phân biệt dấu.
+- **Tuần đã chốt** (`doneWeeks`): chặn thêm/sửa/xoá trong tuần đó; DaySheet hiện nút "Mở lại tuần". Kiểm tra lại lúc lưu (người khác có thể vừa chốt).
+- **Confirm destructive action**: dùng `confirm()` native; message tiếng Việt, nói rõ hệ quả. Thông báo ngắn dùng toast (`notify` trong Dashboard).
+- **Format tiền**: `formatVND(n)` ở `settlement.ts` — `Intl.NumberFormat('vi-VN')` + `"k"`. Ô lịch dùng `formatShort` (1250 → "1,25tr").
 
 ## 7. Code style & conventions
 
@@ -159,24 +174,27 @@ Một function duy nhất, route theo method:
 ## 9. Gotchas / non-obvious behavior
 
 - **Không có persistent localStorage cho `data`**: cũ có nhưng đã bỏ. Chỉ còn `split-money:identity:<code>` cho danh tính. Reload mất tab → load lại từ blob qua `?group=`.
-- **`createGroup` cần `createToken = YYYY-MM-DD` của hôm nay**: đây là "soft auth" — UI ẩn dùng date hiện tại của browser. Nếu lệch timezone với server (server check UTC) có thể fail; chấp nhận trade-off.
+- **Welcome có cổng mật khẩu**: trang `/` chỉ có thông tin app + ô mật khẩu (check ở client cho UX, cùng danh sách với server). Qua cổng mới thấy Tạo nhóm / Vào nhóm bằng mã (nhận mã hoặc link mời). Mật khẩu ở cổng được gửi làm `createToken`. Link mời `?group=` vào thẳng nhóm, không qua cổng.
 - **Polling 5s** (`POLL_INTERVAL_MS` trong `useGroupSync.ts`) — không phải 15s như prompt gốc. Đã giảm xuống cho responsiveness.
 - **Push debounce 800ms** — sửa nhanh nhiều lần chỉ tốn 1 PUT cuối.
 - **`parseAppData`** ở `lib/storage.ts` migrate cả format legacy Python (key `"Tuần X (DD/MM/YYYY)"`, day label tiếng Việt) → schema mới. Khi sửa schema phải cập nhật cả nhánh legacy.
-- **Identity per-group**: chuyển nhóm là phải chọn lại "tôi là ai". Khi `members` list thay đổi và identity cũ không còn → reset identity (logic ở `App.tsx` effect `[sync.groupCode, data]`).
+- **Identity per-group**: chuyển nhóm là phải chọn lại "tôi là ai". Khi `members` list thay đổi và identity cũ không còn → reset identity (logic ở `App.tsx` effect `[sync.groupCode, data]`). `setIdentity`/`setEntryMode` giữ nguyên trường còn lại của record.
+- **Draft nhập liệu nằm trong `DaySheet` state**, không nằm trong `data` — polling 5s thay `data` không làm mất chữ đang gõ.
+- **`resolveConflictPull`** là async: nếu lúc conflict chưa lấy được bản server (`serverData` null) thì fetch lại trước khi áp dụng; fetch fail thì giữ dialog conflict.
 - **Conflict UI** trong Dashboard: render qua prop `conflict` của Dashboard, không phải state nội bộ. Resolved qua `onResolveConflictPull` / `onResolveConflictOverwrite`.
-- **Sync badge** ở header (lines ~224-232 của `Dashboard.tsx`) là display-only button (không có onClick) — chỉ hiển thị status. Đừng wrap nó trong dropdown.
+- **Trạng thái sync** ở header `Dashboard.tsx` là text + chấm màu (`role="status"`), không phải nút. Menu (dropdown) có: Thành viên, Đồng bộ ngay, Đẩy thay đổi (chỉ khi dirty), Sao chép link mời, Tải dữ liệu, Rời nhóm.
 
 ## 10. Khi user yêu cầu việc gì — heuristic nhanh
 
 | Yêu cầu | Khả năng cao động vào |
 |---|---|
-| Thêm field cho expense | `types.ts`, `ExpenseModal.tsx`, `parseAppData` (cả legacy branch), có thể `settlement.ts` nếu ảnh hưởng tính toán |
+| Thêm field cho expense | `types.ts`, `draft.ts`, `FullEntryForm.tsx` (+ `QuickEntry.tsx` nếu cần), `DaySheet.tsx` (save), `parseAppData` (cả legacy branch), có thể `settlement.ts` |
 | Sửa cách tính balance | `features/balances/settlement.ts` |
-| Sửa cách gom tuần | `features/expenses/week.ts` + `WeekCard.tsx` + `Dashboard.tsx` (chỗ `useMemo weeks`) |
+| Sửa cách gom tuần | `features/expenses/week.ts` + `MonthCalendar.tsx` + `WeekSheet.tsx` |
+| Sửa luồng nhập | `DaySheet.tsx`, `QuickEntry.tsx`, `FullEntryForm.tsx`, `suggestions.ts` |
 | Thêm action sync mới | `features/sync/api.ts` + `useGroupSync.ts` + UI ở `Dashboard.tsx` |
 | Đổi UX header / menu | `Dashboard.tsx` (menu đã được consolidate vào 1 dropdown duy nhất) |
-| Đổi UX welcome | `WelcomeScreen.tsx`, `App.tsx` (bootstrap flow) |
+| Đổi UX welcome / mật khẩu | `WelcomeScreen.tsx`, `App.tsx` (bootstrap flow); mật khẩu: cả `netlify/functions/data.ts` + `dev/mockNetlifyData.ts` |
 | Sửa backend behavior | `netlify/functions/data.ts` — nhớ sync regex/contract với `features/sync/api.ts` |
 | Thêm migration data cũ | `lib/storage.ts` `convertLegacy` |
 
@@ -186,7 +204,7 @@ Một function duy nhất, route theo method:
 - Không thêm state library hay routing library.
 - Không đổi sang i18n framework — copy hardcode tiếng Việt.
 - Không thêm authentication thật (mã nhóm = passphrase là design choice).
-- Không lưu lại localStorage cho `data` — đã bỏ chủ ý.
+- Không lưu lại localStorage cho `data` — đã bỏ chủ ý. Tuỳ chọn UI theo nhóm thì gộp vào identity record, không tạo key mới.
 - Không tạo file `.md` document mới trừ khi user bảo. Folder `prompts/` chỉ chứa file context cho Claude.
 - Không add comment giải thích WHAT — chỉ WHY khi non-obvious.
 

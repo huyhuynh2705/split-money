@@ -109,7 +109,8 @@ export async function pushGroup(
     "Content-Type": "application/json",
   };
   if (!opts.force && etag) headers["If-Match"] = etag;
-  if (opts.createToken) headers["X-Create-Token"] = opts.createToken;
+  // Encoded so a passphrase with non-Latin-1 characters cannot make fetch() throw.
+  if (opts.createToken) headers["X-Create-Token"] = encodeURIComponent(opts.createToken);
   let res: Response;
   try {
     res = await fetch(`${ENDPOINT}?group=${encodeURIComponent(safe)}`, {

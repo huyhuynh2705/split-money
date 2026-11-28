@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Icon, { type IconName } from "../components/Icon";
+import Sheet, { SheetHeader } from "../components/Sheet";
 import BalancesSummary from "../features/balances/BalancesSummary";
+import HeroBalance from "../features/balances/HeroBalance";
 import SettlementsList from "../features/balances/SettlementsList";
+import WeekSheet from "../features/balances/WeekSheet";
 import { computeBalances, computeSettlements, formatVND } from "../features/balances/settlement";
-import ExpenseModal from "../features/expenses/ExpenseModal";
-import WeekCard from "../features/expenses/WeekCard";
-import { compareWeekKeys, getWeekKey } from "../features/expenses/week";
+import MonthCalendar from "../features/calendar/MonthCalendar";
+import DaySheet from "../features/expenses/DaySheet";
+import { formatDateISO, getWeekKey } from "../features/expenses/week";
 import MembersModal from "../features/members/MembersModal";
 import type { SyncStatus } from "../features/sync/api";
+import { getEntryMode, setEntryMode, type EntryMode } from "../features/sync/identity";
 import { downloadAppData } from "../lib/storage";
 import type { AppData, Expense } from "../types";
 
@@ -33,141 +38,122 @@ type Props = {
   onSyncNow?: () => Promise<void> | void;
   onPushNow?: () => Promise<void> | void;
   conflict?: ConflictInfo;
-  onResolveConflictPull?: () => void;
+  onResolveConflictPull?: () => Promise<void> | void;
   onResolveConflictOverwrite?: () => Promise<void> | void;
 };
 
+type Tone = "good" | "warn" | "bad";
+
 function formatTime(ts: number | null): string {
   if (!ts) return "—";
-  const d = new Date(ts);
-  return d.toLocaleTimeString(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return new Date(ts).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
 }
 
-function syncBadgeText(sync: SyncInfo): {
-  emoji: string;
-  text: string;
-  tone: "good" | "warn" | "bad";
-} {
-  if (!sync.online) {
-    return { emoji: "🔴", text: "offline", tone: "bad" };
-  }
+function syncStatusText(sync: SyncInfo): { text: string; tone: Tone } {
+  if (!sync.online) return { text: "Mất mạng", tone: "bad" };
   switch (sync.status) {
     case "saving":
-      return { emoji: "⏳", text: "Đang lưu...", tone: "warn" };
+      return { text: "Đang lưu…", tone: "warn" };
     case "loading":
-      return { emoji: "⏳", text: "Đang tải...", tone: "warn" };
+      return { text: "Đang tải…", tone: "warn" };
     case "conflict":
-      return { emoji: "⚠️", text: "Xung đột", tone: "warn" };
+      return { text: "Xung đột dữ liệu", tone: "bad" };
     case "error":
-      return { emoji: "⚠️", text: "Lỗi đồng bộ", tone: "warn" };
+      return { text: "Lỗi đồng bộ", tone: "bad" };
     case "offline":
-      return { emoji: "🔴", text: "Offline", tone: "bad" };
+      return { text: "Không kết nối được", tone: "bad" };
     case "synced":
-      return {
-        emoji: "🟢",
-        text: `Đồng bộ ${formatTime(sync.lastSyncedAt)}`,
-        tone: "good",
-      };
+      return { text: `Đã đồng bộ ${formatTime(sync.lastSyncedAt)}`, tone: "good" };
     case "idle":
     default:
-      return sync.pendingDirty
-        ? { emoji: "🟡", text: "Chưa đồng bộ", tone: "warn" }
-        : {
-            emoji: "🟢",
-            text: sync.lastSyncedAt ? `Đồng bộ ${formatTime(sync.lastSyncedAt)}` : "Sẵn sàng",
-            tone: "good",
-          };
+      if (sync.pendingDirty) return { text: "Chưa đồng bộ", tone: "warn" };
+      return { text: sync.lastSyncedAt ? `Đã đồng bộ ${formatTime(sync.lastSyncedAt)}` : "Sẵn sàng", tone: "good" };
   }
 }
+
+const TONE_DOT: Record<Tone, string> = { good: "bg-pos", warn: "bg-warn", bad: "bg-acc" };
 
 export default function Dashboard({
   data,
   setData,
   onReset,
   sync,
-  currentUser,
+  currentUser = null,
   onSyncNow,
   onPushNow,
   conflict,
   onResolveConflictPull,
   onResolveConflictOverwrite,
 }: Props) {
-  const [editing, setEditing] = useState<Expense | null>(null);
-  const [adding, setAdding] = useState(false);
+  const today = formatDateISO(new Date());
+  const groupCode = sync?.groupCode ?? null;
+
+  const [month, setMonth] = useState(() => {
+    const d = new Date();
+    return { y: d.getFullYear(), m: d.getMonth() };
+  });
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [selectedWeek, setSelectedWeek] = useState<string | null>(null);
   const [showMembers, setShowMembers] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [entryMode, setEntryModeState] = useState<EntryMode>(() => (groupCode ? getEntryMode(groupCode) : "quick"));
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), 2200);
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) return;
-    const onClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
+    const onDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
     };
-    window.addEventListener("mousedown", onClick);
-    return () => window.removeEventListener("mousedown", onClick);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
   }, [menuOpen]);
 
   const doneSet = useMemo(() => new Set(data.doneWeeks), [data.doneWeeks]);
-
   const pendingExpenses = useMemo(
     () => data.expenses.filter((e) => !doneSet.has(getWeekKey(e.date))),
     [data.expenses, doneSet],
   );
-
   const balances = useMemo(() => computeBalances(pendingExpenses, data.members), [pendingExpenses, data.members]);
   const settlements = useMemo(() => computeSettlements(balances), [balances]);
+  const pendingTotal = useMemo(() => pendingExpenses.reduce((s, e) => s + e.amount, 0), [pendingExpenses]);
+  const monthPrefix = `${month.y}-${String(month.m + 1).padStart(2, "0")}`;
+  const monthTotal = useMemo(
+    () => data.expenses.filter((e) => e.date.startsWith(monthPrefix)).reduce((s, e) => s + e.amount, 0),
+    [data.expenses, monthPrefix],
+  );
+  const selectedWeekExpenses = useMemo(() => {
+    if (!selectedWeek) return [];
+    const key = getWeekKey(selectedWeek);
+    return data.expenses.filter((e) => getWeekKey(e.date) === key);
+  }, [data.expenses, selectedWeek]);
 
-  const totalSpend = useMemo(() => data.expenses.reduce((s, e) => s + e.amount, 0), [data.expenses]);
-
-  const noteSuggestions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const e of data.expenses) {
-      const n = e.note.trim();
-      if (!n) continue;
-      counts.set(n, (counts.get(n) ?? 0) + 1);
-    }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([n]) => n);
-  }, [data.expenses]);
-
-  const amountSuggestions = useMemo(() => {
-    const counts: number[] = [];
-    for (const e of data.expenses) {
-      if (!e.amount) continue;
-      const a = e.amount;
-      if (counts.includes(a)) continue;
-      counts.push(a);
-    }
-    return counts.sort((a, b) => a - b);
-  }, [data.expenses]);
-
-  const weeks = useMemo(() => {
-    const map = new Map<string, Expense[]>();
-    for (const e of data.expenses) {
-      const k = getWeekKey(e.date);
-      if (!map.has(k)) map.set(k, []);
-      map.get(k)!.push(e);
-    }
-    return Array.from(map.entries()).sort((a, b) => compareWeekKeys(b[0], a[0]));
-  }, [data.expenses]);
-
-  const toggleWeekDone = (weekKey: string, done: boolean) => {
-    const next = done ? Array.from(new Set([...data.doneWeeks, weekKey])) : data.doneWeeks.filter((k) => k !== weekKey);
+  const setWeekDone = (weekKey: string, done: boolean) => {
+    const next = done
+      ? Array.from(new Set([...data.doneWeeks, weekKey]))
+      : data.doneWeeks.filter((k) => k !== weekKey);
     setData({ ...data, doneWeeks: next });
   };
 
   const upsertExpense = (e: Expense) => {
-    const idx = data.expenses.findIndex((x) => x.id === e.id);
-    const next = idx >= 0 ? data.expenses.map((x) => (x.id === e.id ? e : x)) : [...data.expenses, e];
+    const exists = data.expenses.some((x) => x.id === e.id);
+    const next = exists ? data.expenses.map((x) => (x.id === e.id ? e : x)) : [...data.expenses, e];
     setData({ ...data, expenses: next });
-    setEditing(null);
-    setAdding(false);
   };
 
   const deleteExpense = (id: string) => {
@@ -179,12 +165,24 @@ export default function Dashboard({
     setShowMembers(false);
   };
 
+  const changeEntryMode = (m: EntryMode) => {
+    setEntryModeState(m);
+    if (groupCode) setEntryMode(groupCode, m);
+  };
+
+  const shiftMonth = (delta: number) => {
+    setMonth(({ y, m }) => {
+      const d = new Date(y, m + delta, 1);
+      return { y: d.getFullYear(), m: d.getMonth() };
+    });
+  };
+
   const copyInviteLink = async () => {
-    if (!sync?.groupCode) return;
+    if (!groupCode) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("group", groupCode);
+    const text = url.toString();
     try {
-      const url = new URL(window.location.href);
-      url.searchParams.set("group", sync.groupCode);
-      const text = url.toString();
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
       } else {
@@ -192,236 +190,202 @@ export default function Dashboard({
         ta.value = text;
         document.body.appendChild(ta);
         ta.select();
-        document.execCommand("copy");
+        const ok = document.execCommand("copy");
         document.body.removeChild(ta);
+        if (!ok) throw new Error("copy failed");
       }
-    } catch {}
+      notify("Đã sao chép link mời");
+    } catch {
+      notify("Không sao chép được. Link: " + text);
+    }
   };
 
-  const badge = sync ? syncBadgeText(sync) : null;
-  const badgeToneClass =
-    badge?.tone === "good"
-      ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
-      : badge?.tone === "warn"
-        ? "bg-amber-500/10 text-amber-300 border-amber-500/30"
-        : "bg-rose-500/10 text-rose-300 border-rose-500/30";
+  const status = sync ? syncStatusText(sync) : null;
+
+  const menuItems: { icon: IconName; label: string; onClick: () => void; danger?: boolean; hidden?: boolean }[] = [
+    { icon: "users", label: `Thành viên (${data.members.length})`, onClick: () => setShowMembers(true) },
+    { icon: "refresh", label: "Đồng bộ ngay", onClick: () => void onSyncNow?.(), hidden: !sync },
+    { icon: "upload", label: "Đẩy thay đổi", onClick: () => void onPushNow?.(), hidden: !sync?.pendingDirty },
+    { icon: "link", label: "Sao chép link mời", onClick: () => void copyInviteLink(), hidden: !sync },
+    { icon: "download", label: "Tải dữ liệu về máy", onClick: () => downloadAppData(data) },
+    {
+      icon: "logout",
+      label: "Rời nhóm",
+      danger: true,
+      onClick: () => {
+        if (confirm("Rời nhóm? Dữ liệu trên server vẫn còn, bạn có thể vào lại bằng mã nhóm.")) onReset();
+      },
+    },
+  ];
+
+  const resolve = async (fn?: () => Promise<void> | void) => {
+    setConflictBusy(true);
+    try {
+      await fn?.();
+    } finally {
+      setConflictBusy(false);
+    }
+  };
 
   return (
-    <div className="min-h-full bg-slate-950 text-slate-200">
-      {/* Ambient gradient backdrop */}
-      <div
-        aria-hidden
-        className="pointer-events-none fixed inset-0 z-0 opacity-60"
-        style={{
-          background:
-            "radial-gradient(1000px 500px at 10% -10%, rgba(99,102,241,0.15), transparent 60%), radial-gradient(800px 400px at 100% 0%, rgba(56,189,248,0.08), transparent 60%)",
-        }}
-      />
-
-      <header className="bg-slate-950/80 backdrop-blur-md border-b border-slate-800/80 sticky top-0 z-20">
-        <div className="max-w-5xl mx-auto px-3 sm:px-4 py-3 sm:py-4 flex items-center gap-2 sm:gap-3">
-          <div className="flex items-center gap-2 mr-auto min-w-0">
-            <span className="text-2xl sm:text-3xl">💰</span>
-            <h1 className="text-base sm:text-xl font-bold bg-linear-to-r from-indigo-300 to-sky-300 bg-clip-text text-transparent truncate">
-              Chia Tiền Đi
-            </h1>
-          </div>
-
-          {sync && badge && (
-            <button
-              className={`shrink-0 min-w-20 px-2 sm:px-3 py-1.5 sm:py-2 text-xs sm:text-sm rounded-lg border font-medium flex items-center gap-1.5 sm:gap-2 ${badgeToneClass}`}
-              title={sync.groupCode ? `Nhóm: ${sync.groupCode}` : "Chưa tham gia nhóm"}
-            >
-              <span>{badge.emoji}</span>
-              <span>{badge.text}</span>
-            </button>
-          )}
-
-          <button
-            onClick={() => setShowMembers(true)}
-            className="hidden sm:inline-flex px-3 py-2 text-sm bg-slate-800/80 hover:bg-slate-700 border border-slate-700 rounded-lg font-medium text-slate-200 transition"
-          >
-            👥 Thành viên ({data.members.length})
-          </button>
-
-          <div className="relative" ref={menuRef}>
-            <button
-              onClick={() => setMenuOpen((v) => !v)}
-              className="p-2 rounded-lg hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-slate-700 transition"
-              aria-label="Mở menu"
-              aria-expanded={menuOpen}
-            >
-              <svg
-                width="22"
-                height="22"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <line x1="3" y1="6" x2="21" y2="6" />
-                <line x1="3" y1="12" x2="21" y2="12" />
-                <line x1="3" y1="18" x2="21" y2="18" />
-              </svg>
-            </button>
-
-            {menuOpen && (
-              <div className="absolute right-0 mt-2 w-60 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl shadow-black/50 py-1 z-30 text-sm overflow-hidden">
-                <button
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setShowMembers(true);
-                  }}
-                  className="sm:hidden w-full text-left px-4 py-2.5 hover:bg-slate-800 text-slate-200 transition"
-                >
-                  👥 Thành viên ({data.members.length})
-                </button>
-                {sync && (
-                  <>
-                    <button
-                      onClick={async () => {
-                        setMenuOpen(false);
-                        await onSyncNow?.();
-                      }}
-                      className="w-full text-left px-4 py-2.5 hover:bg-slate-800 text-slate-200 transition"
-                    >
-                      🔄 Đồng bộ ngay
-                    </button>
-                    {sync.pendingDirty && (
-                      <button
-                        onClick={async () => {
-                          setMenuOpen(false);
-                          await onPushNow?.();
-                        }}
-                        className="w-full text-left px-4 py-2.5 hover:bg-slate-800 text-slate-200 transition"
-                      >
-                        ⬆ Đẩy thay đổi
-                      </button>
-                    )}
-                    <button
-                      onClick={async () => {
-                        setMenuOpen(false);
-                        await copyInviteLink();
-                      }}
-                      className="w-full text-left px-4 py-2.5 hover:bg-slate-800 text-slate-200 transition"
-                    >
-                      🔗 Sao chép link mời
-                    </button>
-                  </>
-                )}
-                <button
-                  onClick={() => {
-                    setMenuOpen(false);
-                    downloadAppData(data);
-                  }}
-                  className="w-full text-left px-4 py-2.5 hover:bg-slate-800 text-emerald-300 transition"
-                >
-                  ⬇ Tải dữ liệu về máy
-                </button>
-                <div className="border-t border-slate-800 my-1" />
-                <button
-                  onClick={() => {
-                    setMenuOpen(false);
-                    if (confirm("Rời nhóm? Dữ liệu trên server vẫn còn, bạn có thể tham gia lại bằng mã nhóm.")) {
-                      onReset();
-                    }
-                  }}
-                  className="w-full text-left px-4 py-2.5 hover:bg-rose-500/10 text-rose-400 transition"
-                >
-                  🚪 Rời nhóm
-                </button>
+    <div className="min-h-full bg-paper text-ink">
+      <div className="mx-auto min-h-full max-w-[480px] pb-12">
+        <header className="flex items-start justify-between gap-3 px-[18px] pt-4">
+          <div className="min-w-0">
+            <div className="truncate text-[13px] text-mut">
+              nhóm <b className="font-medium text-ink">{groupCode}</b>
+              {currentUser && (
+                <>
+                  {" "}
+                  · bạn là <b className="font-medium text-ink">{currentUser}</b>
+                </>
+              )}
+            </div>
+            {status && (
+              <div role="status" aria-live="polite" className="mt-1 flex items-center gap-1.5 text-xs text-mut">
+                <span className={`size-1.5 rounded-full ${TONE_DOT[status.tone]}`} />
+                {status.text}
               </div>
             )}
           </div>
+          <div className="flex shrink-0 gap-1">
+            <button
+              type="button"
+              onClick={() => setShowMembers(true)}
+              aria-label="Thành viên"
+              className="grid size-10 place-items-center rounded-full"
+            >
+              <Icon name="users" />
+            </button>
+            <div className="relative" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                aria-label="Mở menu"
+                aria-expanded={menuOpen}
+                className="grid size-10 place-items-center rounded-full"
+              >
+                <Icon name="menu" />
+              </button>
+              {menuOpen && (
+                <div className="absolute right-0 top-11 z-30 w-60 overflow-hidden rounded-xl border border-line bg-sheet py-1 shadow-[0_12px_32px_rgba(29,27,23,0.16)]">
+                  {menuItems
+                    .filter((it) => !it.hidden)
+                    .map((it) => (
+                      <button
+                        key={it.label}
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          it.onClick();
+                        }}
+                        className={`flex h-11 w-full items-center gap-3 px-4 text-left text-[15px] hover:bg-chip ${
+                          it.danger ? "mt-1 border-t border-line text-acc" : ""
+                        }`}
+                      >
+                        <Icon name={it.icon} size={18} className={it.danger ? "" : "text-mut"} />
+                        {it.label}
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <HeroBalance
+          balances={balances}
+          settlements={settlements}
+          currentUser={currentUser}
+          pendingTotal={pendingTotal}
+        />
+
+        <div className="flex items-center justify-between px-[18px] pt-[22px]">
+          <h1 className="whitespace-nowrap font-serif text-[26px] font-semibold leading-none">
+            Tháng {month.m + 1} <span className="text-[0.66em] font-normal text-mut">{month.y}</span>
+          </h1>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => shiftMonth(-1)}
+              aria-label="Tháng trước"
+              className="grid size-[42px] place-items-center rounded-full border border-line"
+            >
+              <Icon name="chevron-left" />
+            </button>
+            <button
+              type="button"
+              onClick={() => shiftMonth(1)}
+              aria-label="Tháng sau"
+              className="grid size-[42px] place-items-center rounded-full border border-line"
+            >
+              <Icon name="chevron-right" />
+            </button>
+          </div>
         </div>
-      </header>
+        <div className="px-[18px] pt-1 text-[13px] text-mut">
+          Đã chi trong tháng <b className="num font-semibold text-ink">{formatVND(monthTotal)}</b>
+        </div>
 
-      <main className="relative max-w-5xl mx-auto px-3 sm:px-4 py-4 sm:py-6 space-y-5 sm:space-y-6">
-        {/* Stats row — 3 col on mobile (compact), padded on sm+ */}
-        <section className="grid grid-cols-3 gap-2 sm:gap-3">
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3 sm:p-4 hover:border-slate-700 transition">
-            <div className="text-[10px] sm:text-xs uppercase text-slate-500 tracking-wide font-semibold">Tổng chi</div>
-            <div className="text-lg sm:text-2xl font-bold text-slate-100 mt-1 font-mono break-all">
-              {formatVND(totalSpend)}
-            </div>
-          </div>
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3 sm:p-4 hover:border-slate-700 transition">
-            <div className="text-[10px] sm:text-xs uppercase text-slate-500 tracking-wide font-semibold">Chi tiêu</div>
-            <div className="text-lg sm:text-2xl font-bold text-slate-100 mt-1">{data.expenses.length}</div>
-          </div>
-          <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3 sm:p-4 hover:border-slate-700 transition">
-            <div className="text-[10px] sm:text-xs uppercase text-slate-500 tracking-wide font-semibold">Số tuần</div>
-            <div className="text-lg sm:text-2xl font-bold text-slate-100 mt-1">{weeks.length}</div>
-          </div>
+        <div className="mt-2.5">
+          <MonthCalendar
+            year={month.y}
+            month={month.m}
+            today={today}
+            selectedDate={selectedDay}
+            expenses={data.expenses}
+            doneWeeks={doneSet}
+            onPickDay={setSelectedDay}
+            onPickWeek={setSelectedWeek}
+          />
+        </div>
+        <p className="mx-3 mt-2 text-xs text-mut">Chạm ngày để nhập · chạm cột tuần để chốt</p>
+
+        <section className="px-[18px] pt-[26px]">
+          <h2 className="font-serif text-[21px] font-semibold">Ai trả ai</h2>
+          <p className="mb-1 mt-0.5 text-[13px] text-mut">Tính trên các tuần chưa chốt</p>
+          <SettlementsList settlements={settlements} currentUser={currentUser} />
         </section>
 
-        <section>
-          <button
-            onClick={() => setAdding(true)}
-            className="w-full py-4 bg-linear-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white rounded-xl font-semibold shadow-lg shadow-indigo-500/20 transition active:scale-[0.99]"
-          >
-            ➕ Thêm chi tiêu mới
-          </button>
+        <section className="px-[18px] pt-[26px]">
+          <h2 className="mb-1 font-serif text-[21px] font-semibold">Số dư</h2>
+          <BalancesSummary balances={balances} currentUser={currentUser} />
         </section>
+      </div>
 
-        <section>
-          <h2 className="text-xs sm:text-sm font-semibold text-slate-400 uppercase tracking-wider mb-3">
-            Số dư từng thành viên
-          </h2>
-          <BalancesSummary balances={balances} />
-        </section>
-
-        <section>
-          <h2 className="text-xs sm:text-sm font-semibold text-slate-400 uppercase tracking-wider mb-3">
-            Giao dịch cần thực hiện <span className="text-slate-500 font-normal normal-case">(chưa thanh toán)</span>
-          </h2>
-          <SettlementsList settlements={settlements} />
-        </section>
-
-        <section>
-          <h2 className="text-xs sm:text-sm font-semibold text-slate-400 uppercase tracking-wider mb-3">
-            Chi tiêu theo tuần
-          </h2>
-          {weeks.length === 0 ? (
-            <div className="p-8 bg-slate-900/50 border border-dashed border-slate-700 rounded-xl text-center text-slate-400">
-              Chưa có chi tiêu nào. Bấm "Thêm chi tiêu mới" để bắt đầu.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {weeks.map(([k, exps], idx) => (
-                <WeekCard
-                  key={k}
-                  weekKey={k}
-                  expenses={exps}
-                  members={data.members}
-                  defaultOpen={idx === 0 && !doneSet.has(k)}
-                  done={doneSet.has(k)}
-                  onToggleDone={(d) => toggleWeekDone(k, d)}
-                  onEdit={(e) => setEditing(e)}
-                  onDelete={deleteExpense}
-                />
-              ))}
-            </div>
-          )}
-        </section>
-
-        <div className="h-4" />
-      </main>
-
-      {(adding || editing) && (
-        <ExpenseModal
+      {selectedDay && (
+        <DaySheet
+          key={selectedDay}
+          date={selectedDay}
+          expenses={data.expenses}
           members={data.members}
-          initial={editing ?? undefined}
-          currentUser={currentUser ?? null}
-          noteSuggestions={noteSuggestions}
-          amountSuggestions={amountSuggestions}
-          onSave={upsertExpense}
-          onClose={() => {
-            setAdding(false);
-            setEditing(null);
+          currentUser={currentUser}
+          doneWeeks={doneSet}
+          entryMode={entryMode}
+          onEntryModeChange={changeEntryMode}
+          onUpsert={upsertExpense}
+          onDelete={deleteExpense}
+          onReopenWeek={(k) => setWeekDone(k, false)}
+          onClose={() => setSelectedDay(null)}
+          notify={notify}
+        />
+      )}
+
+      {selectedWeek && (
+        <WeekSheet
+          weekStart={selectedWeek}
+          expenses={selectedWeekExpenses}
+          members={data.members}
+          currentUser={currentUser}
+          done={doneSet.has(getWeekKey(selectedWeek))}
+          onToggleDone={() => {
+            const key = getWeekKey(selectedWeek);
+            const done = !doneSet.has(key);
+            setWeekDone(key, done);
+            setSelectedWeek(null);
+            notify(done ? "Đã chốt tuần" : "Đã mở lại tuần");
           }}
+          onClose={() => setSelectedWeek(null)}
         />
       )}
 
@@ -435,35 +399,45 @@ export default function Dashboard({
       )}
 
       {conflict && (
-        <div className="fixed inset-0 z-40 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl shadow-black/60 max-w-md w-full p-6 space-y-4">
-            <h2 className="text-lg font-bold text-slate-100">⚠️ Xung đột đồng bộ</h2>
-            <p className="text-sm text-slate-300">Người khác trong nhóm vừa cập nhật dữ liệu trước bạn. Bạn muốn:</p>
-            <ul className="text-sm text-slate-300 space-y-1.5 list-disc list-inside">
-              <li>
-                <strong className="text-slate-100">Tải bản mới</strong> – dùng dữ liệu trên server, các thay đổi local
-                chưa đẩy sẽ mất.
-              </li>
-              <li>
-                <strong className="text-slate-100">Ghi đè</strong> – đẩy dữ liệu local lên server, đè bản người khác vừa
-                lưu.
-              </li>
-            </ul>
-            <div className="flex flex-col sm:flex-row gap-2 sm:gap-3 pt-2">
-              <button
-                onClick={() => onResolveConflictPull?.()}
-                className="flex-1 py-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-lg font-medium transition"
-              >
-                Tải bản mới
-              </button>
-              <button
-                onClick={() => void onResolveConflictOverwrite?.()}
-                className="flex-1 py-3 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold transition"
-              >
-                Ghi đè
-              </button>
-            </div>
+        <Sheet label="Xung đột đồng bộ">
+          <SheetHeader title="Xung đột đồng bộ" />
+          <div className="min-h-0 flex-1 overflow-y-auto px-[18px] pb-3 text-sm leading-relaxed">
+            <p className="text-mut">Người khác trong nhóm vừa cập nhật dữ liệu trước bạn. Bạn muốn:</p>
+            <p className="mt-3">
+              <b className="font-semibold">Tải bản mới</b> — dùng dữ liệu trên server, các thay đổi chưa đẩy của bạn sẽ
+              mất.
+            </p>
+            <p className="mt-2">
+              <b className="font-semibold">Ghi đè</b> — đẩy dữ liệu của bạn lên, đè bản người khác vừa lưu.
+            </p>
           </div>
+          <div className="flex shrink-0 gap-2 border-t border-line px-[18px] pb-[18px] pt-3">
+            <button
+              type="button"
+              disabled={conflictBusy}
+              onClick={() => void resolve(onResolveConflictPull)}
+              className="h-[52px] flex-1 rounded-xl border border-line font-semibold disabled:opacity-40"
+            >
+              Tải bản mới
+            </button>
+            <button
+              type="button"
+              disabled={conflictBusy}
+              onClick={() => void resolve(onResolveConflictOverwrite)}
+              className="h-[52px] flex-1 rounded-xl bg-acc font-semibold text-paper disabled:opacity-40"
+            >
+              Ghi đè
+            </button>
+          </div>
+        </Sheet>
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          className="fixed left-1/2 top-[calc(env(safe-area-inset-top)+12px)] z-50 max-w-[90vw] -translate-x-1/2 animate-fade-in truncate rounded-full bg-ink px-4 py-2.5 text-sm text-paper shadow-lg"
+        >
+          {toast}
         </div>
       )}
     </div>

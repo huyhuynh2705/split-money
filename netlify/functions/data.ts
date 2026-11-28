@@ -2,7 +2,7 @@ import { getStore } from "@netlify/blobs";
 
 const STORE_NAME = "split-money-groups";
 const GROUP_RE = /^[a-z0-9_-]{3,64}$/;
-const DATE_TOKEN_RE = /^\d{4}-\d{2}-\d{2}$/;
+const CREATE_PASSPHRASES = new Set(["expecto patronum", "expecto-patronum"]);
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -11,11 +11,14 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Expose-Headers": "ETag",
 };
 
-function isValidDateToken(s: string): boolean {
-  if (!DATE_TOKEN_RE.test(s)) return false;
-  const d = new Date(`${s}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return false;
-  return d.toISOString().slice(0, 10) === s;
+function isValidCreateToken(raw: string): boolean {
+  let token = raw;
+  try {
+    token = decodeURIComponent(raw);
+  } catch {
+    return false;
+  }
+  return CREATE_PASSPHRASES.has(token.trim().toLowerCase());
 }
 
 function json(body: unknown, init: ResponseInit = {}): Response {
@@ -129,12 +132,12 @@ export default async (req: Request): Promise<Response> => {
       } else if (current == null) {
         // Creating a new blob requires the soft-auth date token.
         const token = req.headers.get("X-Create-Token") ?? "";
-        if (!isValidDateToken(token)) {
+        if (!isValidCreateToken(token)) {
           return json(
             {
               error: "missing_create_token",
               message:
-                "Tạo nhóm mới cần mật khẩu YYYY-MM-DD trong header X-Create-Token.",
+                "Mật khẩu tạo nhóm không đúng.",
             },
             { status: 403 },
           );

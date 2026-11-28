@@ -83,3 +83,32 @@ export function compareWeekKeys(a: string, b: string): number {
   const db = new Date(+mb[3], +mb[2] - 1, +mb[1]).getTime();
   return da - db;
 }
+
+// Monday-first rows of ISO dates covering the whole month, same weeks as getWeekKey.
+export function getMonthGrid(year: number, month: number): string[][] {
+  const cursor = getWeekStart(new Date(year, month, 1));
+  const last = new Date(year, month + 1, 0);
+  const rows: string[][] = [];
+  while (cursor <= last) {
+    const row: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      row.push(formatDateISO(cursor));
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+export function formatWeekRange(iso: string): string {
+  const start = getWeekStart(parseDate(iso));
+  const end = new Date(start);
+  end.setDate(start.getDate() + 6);
+  return `${start.getDate()}/${start.getMonth() + 1} – ${end.getDate()}/${end.getMonth() + 1}`;
+}
+
+export function formatDayTitle(iso: string): string {
+  const d = parseDate(iso);
+  const names = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"];
+  return `${names[isoWeekday(d) - 1]}, ${d.getDate()}/${d.getMonth() + 1}`;
+}

@@ -53,3 +53,11 @@ export function formatVND(n: number): string {
     // }).format(n) + " ₫"
   );
 }
+
+// Compact form for calendar cells: 1250 -> "1,25tr", 180 -> "180".
+export function formatShort(n: number): string {
+  if (Math.abs(n) >= 1000) {
+    return new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(n / 1000) + "tr";
+  }
+  return String(Math.round(n));
+}

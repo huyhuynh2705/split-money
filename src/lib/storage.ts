@@ -11,6 +11,8 @@ const DAY_OFFSET: Record<string, number> = {
   "Chủ nhật": 6,
 };
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 function uid(): string {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
@@ -101,6 +103,14 @@ export function parseAppData(text: string): AppData {
   const legacy = convertLegacy(raw);
   if (legacy) return legacy;
   throw new Error("Định dạng file JSON không hợp lệ.");
+}
+
+// Only applied to imported files: filtering on sync would make the next push silently delete rows on the server.
+export function dropInvalidExpenses(data: AppData): { data: AppData; dropped: number } {
+  const expenses = data.expenses.filter(
+    (e) => ISO_DATE_RE.test(e.date) && Number.isFinite(e.amount) && e.amount > 0 && e.payer !== "",
+  );
+  return { data: { ...data, expenses }, dropped: data.expenses.length - expenses.length };
 }
 
 export function downloadAppData(data: AppData, filename = "split-money.json") {

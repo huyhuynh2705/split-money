@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 
 const GROUP_RE = /^[a-z0-9_-]{3,64}$/;
-const DATE_TOKEN_RE = /^\d{4}-\d{2}-\d{2}$/;
+const CREATE_PASSPHRASES = new Set(["expecto patronum", "expecto-patronum"]);
 
 function hashEtag(text: string): string {
   let h = 0x811c9dc5;
@@ -15,11 +15,14 @@ function hashEtag(text: string): string {
   return `"${(h >>> 0).toString(16)}-${text.length.toString(16)}"`;
 }
 
-function isValidDateToken(s: string): boolean {
-  if (!DATE_TOKEN_RE.test(s)) return false;
-  const d = new Date(`${s}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return false;
-  return d.toISOString().slice(0, 10) === s;
+function isValidCreateToken(raw: string): boolean {
+  let token = raw;
+  try {
+    token = decodeURIComponent(raw);
+  } catch {
+    return false;
+  }
+  return CREATE_PASSPHRASES.has(token.trim().toLowerCase());
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -158,11 +161,11 @@ export function mockNetlifyData(): Plugin {
                 (typeof req.headers["x-create-token"] === "string"
                   ? req.headers["x-create-token"]
                   : "") ?? "";
-              if (!isValidDateToken(token)) {
+              if (!isValidCreateToken(token)) {
                 return sendJson(res, 403, {
                   error: "missing_create_token",
                   message:
-                    "Tạo nhóm mới cần mật khẩu YYYY-MM-DD trong header X-Create-Token.",
+                    "Mật khẩu tạo nhóm không đúng.",
                 });
               }
             }
