@@ -8,7 +8,7 @@ import WeekSheet from "../features/balances/WeekSheet";
 import { computeBalances, computeSettlements, formatVND } from "../features/balances/settlement";
 import MonthCalendar from "../features/calendar/MonthCalendar";
 import DaySheet from "../features/expenses/DaySheet";
-import { formatDateISO, getWeekKey } from "../features/expenses/week";
+import { formatDateISO, getWeekKey, parseDate } from "../features/expenses/week";
 import MembersModal from "../features/members/MembersModal";
 import type { SyncStatus } from "../features/sync/api";
 import { getEntryMode, setEntryMode, type EntryMode } from "../features/sync/identity";
@@ -175,6 +175,15 @@ export default function Dashboard({
       const d = new Date(y, m + delta, 1);
       return { y: d.getFullYear(), m: d.getMonth() };
     });
+  };
+
+  // Day sheet ‹ › / swipe. The calendar behind follows so the selected cell stays visible.
+  const shiftDay = (delta: number) => {
+    if (!selectedDay) return;
+    const d = parseDate(selectedDay);
+    d.setDate(d.getDate() + delta);
+    setSelectedDay(formatDateISO(d));
+    setMonth({ y: d.getFullYear(), m: d.getMonth() });
   };
 
   const copyInviteLink = async () => {
@@ -355,7 +364,6 @@ export default function Dashboard({
 
       {selectedDay && (
         <DaySheet
-          key={selectedDay}
           date={selectedDay}
           expenses={data.expenses}
           members={data.members}
@@ -366,6 +374,7 @@ export default function Dashboard({
           onUpsert={upsertExpense}
           onDelete={deleteExpense}
           onReopenWeek={(k) => setWeekDone(k, false)}
+          onShiftDay={shiftDay}
           onClose={() => setSelectedDay(null)}
           notify={notify}
         />

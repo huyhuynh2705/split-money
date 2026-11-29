@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import ChoiceChip from "../../components/ChoiceChip";
 import type { Expense } from "../../types";
 import { formatVND } from "../balances/settlement";
@@ -29,6 +29,12 @@ export default function FullEntryForm({ draft, onChange, members, currentUser, e
     () => (active === "note" ? suggestNotes(expenses, draft.note) : []),
     [active, expenses, draft.note],
   );
+
+  // Suggestion rows render above the focused field and push it down; keep the field on screen.
+  useEffect(() => {
+    if (active && document.activeElement instanceof HTMLElement)
+      document.activeElement.scrollIntoView({ block: "nearest" });
+  }, [active, amountRows.length, noteRows.length]);
 
   const focusField = (f: Field) => {
     if (blurTimer.current) clearTimeout(blurTimer.current);
