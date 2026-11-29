@@ -147,7 +147,7 @@ Một function duy nhất, route theo method:
 - **Font**: `font-serif` (Fraunces) cho tiêu đề và số tiền lớn; `font-sans` (Be Vietnam Pro) cho chữ. Số tiền dùng utility `num` (tabular-nums). Font tự host trong `src/assets/fonts`, không gọi Google Fonts.
 - **Mobile first**: nội dung là 1 cột `max-w-[480px] mx-auto`; desktop chỉ căn giữa cột đó. Tap target ≥ 40px.
 - **Overlay**: dùng `Sheet` (bottom sheet) cho mọi dialog — không làm modal giữa màn hình. Sheet không truyền `onClose` = không đóng được (identity, conflict).
-- **Luồng nhập**: chạm ngày trên lịch → `DaySheet`. Hai cách nhập (nhớ theo identity record): Nhập nhanh (mẫu khoản cũ / 1 dòng "ghi chú số tiền") và Đủ trường. Gợi ý là danh sách autocomplete đặt **phía trên** ô nhập (bàn phím không che), lọc không phân biệt dấu.
+- **Luồng nhập**: chạm ngày trên lịch → `DaySheet`. Hai cách nhập (nhớ theo identity record): Nhập nhanh (1 dòng "ghi chú số tiền"; khi đã gõ chữ hiện tối đa 2 khoản cũ khớp) và Đủ trường. Gợi ý là danh sách autocomplete đặt **phía trên** ô nhập (bàn phím không che), lọc không phân biệt dấu. Nút ‹ › hoặc vuốt ngang ở header/danh sách để chuyển ngày; khoản mới đang gõ dở được mang sang ngày mới, đang sửa khoản cũ thì bị huỷ.
 - **Tuần đã chốt** (`doneWeeks`): chặn thêm/sửa/xoá trong tuần đó; DaySheet hiện nút "Mở lại tuần". Kiểm tra lại lúc lưu (người khác có thể vừa chốt).
 - **Confirm destructive action**: dùng `confirm()` native; message tiếng Việt, nói rõ hệ quả. Thông báo ngắn dùng toast (`notify` trong Dashboard).
 - **Format tiền**: `formatVND(n)` ở `settlement.ts` — `Intl.NumberFormat('vi-VN')` + `"k"`. Ô lịch dùng `formatShort` (1250 → "1,25tr").
@@ -179,7 +179,8 @@ Một function duy nhất, route theo method:
 - **Push debounce 800ms** — sửa nhanh nhiều lần chỉ tốn 1 PUT cuối.
 - **`parseAppData`** ở `lib/storage.ts` migrate cả format legacy Python (key `"Tuần X (DD/MM/YYYY)"`, day label tiếng Việt) → schema mới. Khi sửa schema phải cập nhật cả nhánh legacy.
 - **Identity per-group**: chuyển nhóm là phải chọn lại "tôi là ai". Khi `members` list thay đổi và identity cũ không còn → reset identity (logic ở `App.tsx` effect `[sync.groupCode, data]`). `setIdentity`/`setEntryMode` giữ nguyên trường còn lại của record.
-- **Draft nhập liệu nằm trong `DaySheet` state**, không nằm trong `data` — polling 5s thay `data` không làm mất chữ đang gõ.
+- **Draft nhập liệu nằm trong `DaySheet` state**, không nằm trong `data` — polling 5s thay `data` không làm mất chữ đang gõ. `DaySheet` không remount khi đổi ngày (không có `key={selectedDay}`) để giữ draft.
+- **Bàn phím iOS**: `Sheet` đặt overlay theo `visualViewport` (top/height). Trong `DaySheet`, vùng header + danh sách có `shrink-[1000]` để co trước, giữ hàng chip + ô nhập luôn thấy được; đừng đặt `shrink-0` cho phần gợi ý/picker trong `QuickEntry`.
 - **`resolveConflictPull`** là async: nếu lúc conflict chưa lấy được bản server (`serverData` null) thì fetch lại trước khi áp dụng; fetch fail thì giữ dialog conflict.
 - **Conflict UI** trong Dashboard: render qua prop `conflict` của Dashboard, không phải state nội bộ. Resolved qua `onResolveConflictPull` / `onResolveConflictOverwrite`.
 - **Trạng thái sync** ở header `Dashboard.tsx` là text + chấm màu (`role="status"`), không phải nút. Menu (dropdown) có: Thành viên, Đồng bộ ngay, Đẩy thay đổi (chỉ khi dirty), Sao chép link mời, Tải dữ liệu, Rời nhóm.
