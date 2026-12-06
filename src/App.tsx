@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { normaliseGroupCode } from "./features/sync/api";
+import {
+  clearPersonalKey,
+  getSavedPersonalKey,
+  PERSONAL_STORE,
+  savePersonalKey,
+} from "./features/personal/ledger";
+import { GROUP_STORE, normaliseGroupCode } from "./features/sync/api";
 import { getIdentity, setIdentity as saveIdentity } from "./features/sync/identity";
 import IdentityModal from "./features/sync/IdentityModal";
-import { useGroupSync } from "./features/sync/useGroupSync";
+import { useGroupSync, type JoinResult } from "./features/sync/useGroupSync";
 import Dashboard from "./screens/Dashboard";
-import WelcomeScreen from "./screens/WelcomeScreen";
-import type { AppData } from "./types";
+import PersonalDashboard from "./screens/PersonalDashboard";
+import WelcomeScreen, { type WelcomeTab } from "./screens/WelcomeScreen";
+import type { AppData, PersonalData } from "./types";
 
 function readGroupFromURL(): string | null {
   if (typeof window === "undefined") return null;
@@ -35,19 +42,35 @@ function writeGroupToURL(code: string | null) {
   }
 }
 
+function joinErrorText(result: Exclude<JoinResult<unknown>, { ok: true }>, notFound: string): string {
+  if (result.reason === "not_found") return notFound;
+  if (result.reason === "network") return "Không kết nối được server. Kiểm tra mạng và thử lại.";
+  if (result.reason === "invalid") return "Mã trên URL không hợp lệ.";
+  return result.message ? `Lỗi server: ${result.message}` : "Server lỗi, thử lại sau.";
+}
+
 export default function App() {
   const [data, setData] = useState<AppData | null>(null);
+  const [personalData, setPersonalData] = useState<PersonalData | null>(null);
   const initialInviteRef = useRef<string | null>(readGroupFromURL());
+  // An invite link wins over a remembered personal login.
+  const initialPersonalRef = useRef<string | null>(initialInviteRef.current ? null : getSavedPersonalKey());
 
-  const [bootstrapping, setBootstrapping] = useState<boolean>(Boolean(initialInviteRef.current));
-  const [welcomeError, setWelcomeError] = useState<string | null>(null);
+  const [bootstrapping, setBootstrapping] = useState<boolean>(
+    Boolean(initialInviteRef.current || initialPersonalRef.current),
+  );
+  const [welcomeError, setWelcomeError] = useState<{ tab: WelcomeTab; message: string } | null>(null);
   const [identity, setIdentity] = useState<string | null>(null);
 
   const applyRemoteData = useCallback((d: AppData) => {
     setData(d);
   }, []);
+  const applyRemotePersonal = useCallback((d: PersonalData) => {
+    setPersonalData(d);
+  }, []);
 
-  const sync = useGroupSync({ data, applyRemoteData });
+  const sync = useGroupSync({ store: GROUP_STORE, data, applyRemoteData });
+  const personal = useGroupSync({ store: PERSONAL_STORE, data: personalData, applyRemoteData: applyRemotePersonal });
 
   // Load saved identity whenever the active group changes; revalidate against members.
   useEffect(() => {
@@ -72,34 +95,36 @@ export default function App() {
     [sync.groupCode],
   );
 
-  // Bootstrap from URL group code (only source of persistence now).
+  // Bootstrap from URL group code, else from the remembered personal ledger.
   useEffect(() => {
     const invite = initialInviteRef.current;
-    if (!invite) {
+    const savedKey = initialPersonalRef.current;
+    if (!invite && !savedKey) {
       setBootstrapping(false);
       return;
     }
 
     let cancelled = false;
     (async () => {
-      const result = await sync.joinGroup(invite);
-      if (cancelled) return;
-
-      if (result.ok) {
-        setBootstrapping(false);
-        return;
-      }
-
-      // Failed: strip URL, show notice on Welcome.
-      writeGroupToURL(null);
-      if (result.reason === "not_found") {
-        setWelcomeError(`Nhóm "${invite}" không tồn tại.`);
-      } else if (result.reason === "network") {
-        setWelcomeError("Không kết nối được server. Kiểm tra mạng và thử lại.");
-      } else if (result.reason === "invalid") {
-        setWelcomeError("Mã nhóm trên URL không hợp lệ.");
-      } else {
-        setWelcomeError(result.message ? `Lỗi server: ${result.message}` : "Server lỗi, thử lại sau.");
+      if (invite) {
+        const result = await sync.joinGroup(invite);
+        if (cancelled) return;
+        if (!result.ok) {
+          // Failed: strip URL, show notice on Welcome.
+          writeGroupToURL(null);
+          setWelcomeError({ tab: "group", message: joinErrorText(result, `Nhóm "${invite}" không tồn tại.`) });
+        }
+      } else if (savedKey) {
+        const result = await personal.joinGroup(savedKey);
+        if (cancelled) return;
+        if (!result.ok) {
+          // Keep the saved login on network/server errors so a reload can retry.
+          if (result.reason === "not_found" || result.reason === "invalid") clearPersonalKey();
+          setWelcomeError({
+            tab: "personal",
+            message: joinErrorText(result, "Sổ cá nhân đã lưu không còn trên server. Đăng nhập lại."),
+          });
+        }
       }
       setBootstrapping(false);
     })();
@@ -120,6 +145,31 @@ export default function App() {
     setWelcomeError(null);
   }, [sync]);
 
+  const loginPersonal = useCallback(
+    async (key: string) => {
+      const result = await personal.joinGroup(key);
+      if (result.ok) savePersonalKey(key);
+      return result;
+    },
+    [personal],
+  );
+
+  const createPersonal = useCallback(
+    async (key: string) => {
+      const result = await personal.createGroup(key, { entries: [] });
+      if (result.ok) savePersonalKey(key);
+      return result;
+    },
+    [personal],
+  );
+
+  const logoutPersonal = useCallback(() => {
+    personal.leaveGroup();
+    clearPersonalKey();
+    setPersonalData(null);
+    setWelcomeError(null);
+  }, [personal]);
+
   const headerInfo = useMemo(
     () => ({
       groupCode: sync.groupCode,
@@ -137,7 +187,7 @@ export default function App() {
       <div className="flex min-h-full items-center justify-center bg-paper p-6 text-ink">
         <div className="flex flex-col items-center gap-4" role="status">
           <div className="size-8 animate-spin rounded-full border-[3px] border-line border-t-ink" />
-          <div className="text-sm text-mut">Đang tải dữ liệu nhóm…</div>
+          <div className="text-sm text-mut">Đang tải dữ liệu…</div>
         </div>
       </div>
     );
@@ -166,5 +216,36 @@ export default function App() {
     );
   }
 
-  return <WelcomeScreen initialError={welcomeError} onCreateGroup={sync.createGroup} onJoinGroup={sync.joinGroup} />;
+  if (personal.groupCode && personalData) {
+    return (
+      <PersonalDashboard
+        data={personalData}
+        setData={setPersonalData}
+        onLogout={logoutPersonal}
+        sync={{
+          groupCode: personal.groupCode,
+          etag: personal.etag,
+          lastSyncedAt: personal.lastSyncedAt,
+          status: personal.status,
+          online: personal.online,
+          pendingDirty: personal.pendingDirty,
+        }}
+        onSyncNow={personal.pullNow}
+        onPushNow={personal.pushNow}
+        hasConflict={personal.conflict !== null}
+        onResolveConflictPull={personal.resolveConflictPull}
+        onResolveConflictOverwrite={personal.resolveConflictOverwrite}
+      />
+    );
+  }
+
+  return (
+    <WelcomeScreen
+      initialError={welcomeError}
+      onCreateGroup={sync.createGroup}
+      onJoinGroup={sync.joinGroup}
+      onCreatePersonal={createPersonal}
+      onLoginPersonal={loginPersonal}
+    />
+  );
 }

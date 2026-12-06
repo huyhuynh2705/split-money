@@ -25,10 +25,23 @@ export function normaliseGroupCode(raw: string): string | null {
   return code;
 }
 
-export type FetchOkData = {
+// Which blob namespace a sync session talks to: shared groups or personal ledgers.
+export type BlobStore<T> = {
+  param: "group" | "personal";
+  normalise: (raw: string) => string | null;
+  parse: (raw: unknown) => T;
+};
+
+export const GROUP_STORE: BlobStore<AppData> = {
+  param: "group",
+  normalise: normaliseGroupCode,
+  parse: (raw) => parseAppData(JSON.stringify(raw)),
+};
+
+export type FetchOkData<T> = {
   ok: true;
   notModified?: false;
-  data: AppData | null;
+  data: T | null;
   etag: string | null;
 };
 export type FetchNotModified = { ok: true; notModified: true; etag: string };
@@ -37,24 +50,26 @@ export type FetchErr = {
   reason: "network" | "invalid" | "server";
   message?: string;
 };
-export type FetchResult = FetchOkData | FetchNotModified | FetchErr;
+export type FetchResult<T> = FetchOkData<T> | FetchNotModified | FetchErr;
 
-export async function fetchGroup(code: string): Promise<FetchOkData | FetchErr>;
-export async function fetchGroup(
+export async function fetchGroup<T>(store: BlobStore<T>, code: string): Promise<FetchOkData<T> | FetchErr>;
+export async function fetchGroup<T>(
+  store: BlobStore<T>,
   code: string,
   opts: { ifNoneMatch?: string | null },
-): Promise<FetchResult>;
-export async function fetchGroup(
+): Promise<FetchResult<T>>;
+export async function fetchGroup<T>(
+  store: BlobStore<T>,
   code: string,
   opts: { ifNoneMatch?: string | null } = {},
-): Promise<FetchResult> {
-  const safe = normaliseGroupCode(code);
+): Promise<FetchResult<T>> {
+  const safe = store.normalise(code);
   if (!safe) return { ok: false, reason: "invalid" };
   const headers: Record<string, string> = { Accept: "application/json" };
   if (opts.ifNoneMatch) headers["If-None-Match"] = opts.ifNoneMatch;
   let res: Response;
   try {
-    res = await fetch(`${ENDPOINT}?group=${encodeURIComponent(safe)}`, {
+    res = await fetch(`${ENDPOINT}?${store.param}=${encodeURIComponent(safe)}`, {
       method: "GET",
       headers,
     });
@@ -76,7 +91,7 @@ export async function fetchGroup(
     if (body.data == null) {
       return { ok: true, data: null, etag: null };
     }
-    const data = parseAppData(JSON.stringify(body.data));
+    const data = store.parse(body.data);
     const etag = res.headers.get("ETag") ?? body.etag ?? null;
     return { ok: true, data, etag };
   } catch (err) {
@@ -93,27 +108,28 @@ export type PushResult =
   | { ok: false; reason: "conflict"; serverEtag: string | null }
   | {
       ok: false;
-      reason: "network" | "invalid" | "server" | "unauthorized";
+      reason: "network" | "invalid" | "server" | "exists";
       message?: string;
     };
 
-export async function pushGroup(
+export async function pushGroup<T>(
+  store: BlobStore<T>,
   code: string,
-  data: AppData,
+  data: T,
   etag: string | null,
-  opts: { force?: boolean; createToken?: string } = {},
+  opts: { force?: boolean; create?: boolean } = {},
 ): Promise<PushResult> {
-  const safe = normaliseGroupCode(code);
+  const safe = store.normalise(code);
   if (!safe) return { ok: false, reason: "invalid" };
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
   if (!opts.force && etag) headers["If-Match"] = etag;
-  // Encoded so a passphrase with non-Latin-1 characters cannot make fetch() throw.
-  if (opts.createToken) headers["X-Create-Token"] = encodeURIComponent(opts.createToken);
+  // Create-only: the server refuses (412) instead of overwriting an existing blob.
+  if (opts.create) headers["If-None-Match"] = "*";
   let res: Response;
   try {
-    res = await fetch(`${ENDPOINT}?group=${encodeURIComponent(safe)}`, {
+    res = await fetch(`${ENDPOINT}?${store.param}=${encodeURIComponent(safe)}`, {
       method: "PUT",
       headers,
       body: JSON.stringify(data),
@@ -133,8 +149,8 @@ export async function pushGroup(
     }
     return { ok: false, reason: "conflict", serverEtag };
   }
-  if (res.status === 403) {
-    return { ok: false, reason: "unauthorized", message: `HTTP 403` };
+  if (res.status === 412) {
+    return { ok: false, reason: "exists" };
   }
   if (!res.ok) {
     return { ok: false, reason: "server", message: `HTTP ${res.status}` };
@@ -168,24 +184,25 @@ export async function deleteGroup(code: string): Promise<boolean> {
   }
 }
 
-export async function pushWithRetry(
+export async function pushWithRetry<T>(
+  store: BlobStore<T>,
   code: string,
-  data: AppData,
+  data: T,
   etag: string | null,
-  opts: { force?: boolean; attempts?: number; createToken?: string } = {},
+  opts: { force?: boolean; attempts?: number; create?: boolean } = {},
 ): Promise<PushResult> {
   const attempts = opts.attempts ?? 3;
   let lastErr: PushResult = { ok: false, reason: "network" };
   for (let i = 0; i < attempts; i++) {
-    const r = await pushGroup(code, data, etag, {
+    const r = await pushGroup(store, code, data, etag, {
       force: opts.force,
-      createToken: opts.createToken,
+      create: opts.create,
     });
     if (r.ok) return r;
     if (
       r.reason === "conflict" ||
       r.reason === "invalid" ||
-      r.reason === "unauthorized"
+      r.reason === "exists"
     ) {
       return r;
     }

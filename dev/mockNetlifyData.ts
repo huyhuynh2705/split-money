@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 
 const GROUP_RE = /^[a-z0-9_-]{3,64}$/;
-const CREATE_PASSPHRASES = new Set(["expecto patronum", "expecto-patronum"]);
+const PERSONAL_RE = /^[a-f0-9]{64}$/;
 
 function hashEtag(text: string): string {
   let h = 0x811c9dc5;
@@ -13,16 +13,6 @@ function hashEtag(text: string): string {
     h = Math.imul(h, 0x01000193);
   }
   return `"${(h >>> 0).toString(16)}-${text.length.toString(16)}"`;
-}
-
-function isValidCreateToken(raw: string): boolean {
-  let token = raw;
-  try {
-    token = decodeURIComponent(raw);
-  } catch {
-    return false;
-  }
-  return CREATE_PASSPHRASES.has(token.trim().toLowerCase());
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -39,7 +29,7 @@ function setCors(res: ServerResponse) {
   res.setHeader("Access-Control-Allow-Methods", "GET, PUT, DELETE, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type, If-Match, If-None-Match, X-Create-Token",
+    "Content-Type, If-Match, If-None-Match",
   );
   res.setHeader("Access-Control-Expose-Headers", "ETag");
 }
@@ -84,7 +74,7 @@ export function mockNetlifyData(): Plugin {
     name: "mock-netlify-data",
     apply: "serve",
     configureServer(server) {
-      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(path.join(dataDir, "personal"), { recursive: true });
       seedDemoIfMissing(dataDir);
 
       server.middlewares.use("/.netlify/functions/data", async (req, res) => {
@@ -95,14 +85,15 @@ export function mockNetlifyData(): Plugin {
         }
 
         const url = new URL(req.url ?? "/", "http://localhost");
-        const code = (url.searchParams.get("group") ?? "").trim().toLowerCase();
-        if (!GROUP_RE.test(code)) {
+        const personal = url.searchParams.has("personal");
+        const code = (url.searchParams.get(personal ? "personal" : "group") ?? "").trim().toLowerCase();
+        if (!(personal ? PERSONAL_RE : GROUP_RE).test(code)) {
           return sendJson(res, 400, {
             error: "invalid_group",
-            message: "Mã nhóm không hợp lệ.",
+            message: "Mã không hợp lệ.",
           });
         }
-        const file = path.join(dataDir, `${code}.json`);
+        const file = path.join(dataDir, personal ? "personal" : "", `${code}.json`);
 
         try {
           if (req.method === "GET") {
@@ -137,7 +128,7 @@ export function mockNetlifyData(): Plugin {
             if (!parsed || typeof parsed !== "object") {
               return sendJson(res, 400, {
                 error: "invalid_body",
-                message: "Body phải là object AppData.",
+                message: "Body phải là object.",
               });
             }
             const ifMatch = req.headers["if-match"];
@@ -156,18 +147,8 @@ export function mockNetlifyData(): Plugin {
                   }),
                 );
               }
-            } else if (!exists) {
-              const token =
-                (typeof req.headers["x-create-token"] === "string"
-                  ? req.headers["x-create-token"]
-                  : "") ?? "";
-              if (!isValidCreateToken(token)) {
-                return sendJson(res, 403, {
-                  error: "missing_create_token",
-                  message:
-                    "Mật khẩu tạo nhóm không đúng.",
-                });
-              }
+            } else if (req.headers["if-none-match"] === "*" && exists) {
+              return sendJson(res, 412, { error: "exists", message: "Đã tồn tại." });
             }
             const normalised = JSON.stringify(parsed);
             fs.writeFileSync(file, normalised);

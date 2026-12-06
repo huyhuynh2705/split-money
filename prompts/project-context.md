@@ -6,7 +6,9 @@ File này tự chứa đủ context để Claude tiếp tục làm việc khi m�
 
 ## 1. Project là gì
 
-App web **chia tiền theo nhóm** (Vietnamese-first UX). Người dùng nhập chi tiêu chung, app tính ai nợ ai bao nhiêu, gợi ý các giao dịch tối thiểu để tất toán. Nhiều người trong cùng nhóm cùng xem/sửa một bộ data qua **mã nhóm** (passphrase nhẹ, không có auth thật).
+App web **chia tiền theo nhóm** + **sổ thu chi cá nhân** (Vietnamese-first UX).
+- **Nhóm**: nhập chi tiêu chung, app tính ai nợ ai bao nhiêu, gợi ý các giao dịch tối thiểu để tất toán. Nhiều người cùng xem/sửa một bộ data qua **mã nhóm** (không có auth thật).
+- **Cá nhân**: 1 người ghi khoản thu/chi theo ngày trên cùng giao diện lịch. Định danh **chỉ bằng mật khẩu** (không username): browser băm SHA-256 → key lưu dữ liệu.
 
 - **Repo**: `fe-split-money`, deploy trên Netlify (FE + Netlify Functions).
 - **Lưu ý quan trọng**: app **không** persist data ở localStorage nữa — nguồn truth duy nhất là blob trên server, mã nhóm trên URL query là điểm vào để load lại.
@@ -31,6 +33,7 @@ src/
   assets/fonts/                     // woff2 Fraunces + Be Vietnam Pro (latin + vietnamese) + license OFL
   components/
     Icon.tsx                        // bộ icon SVG stroke duy nhất của app
+    Menu.tsx                        // nút menu + dropdown (đóng khi bấm ra ngoài / Escape)
     Sheet.tsx                       // bottom sheet (scrim, Escape, bám visualViewport cho bàn phím iOS) + SheetHeader
     ChoiceChip.tsx                  // chip chọn (người chi, chia cho…)
   lib/
@@ -53,14 +56,20 @@ src/
       settlement.ts                 // computeBalances, computeSettlements (greedy 2-pointer), formatVND, formatShort
     members/
       MembersModal.tsx              // sheet CRUD danh sách thành viên
+    personal/
+      ledger.ts                     // parsePersonalData, PERSONAL_STORE, personalKey (SHA-256), get/save/clearPersonalKey
+      PersonalDaySheet.tsx          // sheet 1 ngày của sổ cá nhân: nút Chi|Thu + nhập nhanh "ăn trưa 50"
     sync/
-      api.ts                        // fetchGroup / pushGroup / pushWithRetry / GROUP_CODE_RE
+      api.ts                        // BlobStore<T> (GROUP_STORE), fetchGroup / pushGroup / pushWithRetry / GROUP_CODE_RE
+      status.ts                     // syncStatusText, TONE_DOT, SyncInfo (dùng chung 2 dashboard)
+      ConflictSheet.tsx             // sheet xung đột (Tải bản mới / Ghi đè)
       useGroupSync.ts               // hook quản lý toàn bộ vòng đời sync (state machine)
       identity.ts                   // get/set/clear identity per-group trong localStorage
       IdentityModal.tsx             // chọn "tôi là ai" trong nhóm
   screens/
-    WelcomeScreen.tsx               // landing: tạo nhóm / tham gia nhóm
+    WelcomeScreen.tsx               // landing: switch Cá nhân | Nhóm; trang tạo nhóm (thành viên)
     Dashboard.tsx                   // màn hình chính sau khi vào nhóm
+    PersonalDashboard.tsx           // màn hình sổ cá nhân: Thu · Chi · Còn lại + lịch
 netlify/
   functions/
     data.ts                         // GET/PUT/DELETE blob theo mã nhóm
@@ -89,6 +98,10 @@ type AppData = {
 };
 
 type Balance = { person: string; amount: number }; // >0 nên nhận, <0 phải trả
+
+// Sổ cá nhân — schema riêng, không dùng chung AppData
+type Entry = { id: string; date: string; kind: "chi" | "thu"; amount: number; note: string };
+type PersonalData = { entries: Entry[] };
 type Settlement = { from: string; to: string; amount: number };
 ```
 
@@ -101,11 +114,13 @@ type Settlement = { from: string; to: string; amount: number };
 ### Backend — `netlify/functions/data.ts`
 Một function duy nhất, route theo method:
 
+- Namespace: `?group=<code>` → store `split-money-groups`; `?personal=<sha256 hex>` → store `split-money-personal` (regex `/^[a-f0-9]{64}$/`). Tách store để hash 64 ký tự (vẫn khớp regex mã nhóm) không mở được qua ô "Vào nhóm".
 - `GET /.netlify/functions/data?group=<code>` — trả `{ data, etag } | { data: null, etag: null }`. Hỗ trợ `If-None-Match` → 304.
 - `PUT /.netlify/functions/data?group=<code>` — body là `AppData` JSON.
   - Có `If-Match` → optimistic concurrency, mismatch → 409 kèm body `{ etag: currentEtag }`.
-  - Không có `If-Match` + blob chưa tồn tại → cần header `X-Create-Token` = mật khẩu tạo nhóm (đã `encodeURIComponent`). Server decode, `trim().toLowerCase()` rồi so với `["expecto patronum", "expecto-patronum"]`. Đây là "soft auth" để chống tạo loạn nhóm rác. Nếu thiếu/sai → 403. Mock dev (`dev/mockNetlifyData.ts`) dùng cùng logic — sửa thì sửa cả hai.
-  - Không có `If-Match` + blob đã tồn tại → ghi đè (force overwrite).
+  - `If-None-Match: *` (tạo mới) + blob đã tồn tại → 412 `exists`, không ghi đè. Tạo nhóm / tạo sổ đều dùng header này. **Không còn mật khẩu tạo nhóm** (đã bỏ "expecto patronum") — ai cũng tạo được.
+  - Không có `If-Match` (và không `If-None-Match: *`) → ghi đè (force overwrite, dùng khi chọn "Ghi đè" lúc xung đột).
+  - Mock dev (`dev/mockNetlifyData.ts`, file ở `.dev-data/` và `.dev-data/personal/`) dùng cùng logic — sửa thì sửa cả hai.
 - `DELETE /.netlify/functions/data?group=<code>` — xoá blob.
 - `OPTIONS` — CORS preflight.
 
@@ -117,26 +132,30 @@ Một function duy nhất, route theo method:
 
 ### Frontend — `features/sync/`
 
-**`api.ts`**: pure functions wrap `fetch`.
-- `fetchGroup(code, { ifNoneMatch? })` → `FetchOkData | FetchNotModified | FetchErr`. Reason: `network | invalid | server`.
-- `pushGroup(code, data, etag, { force?, createToken? })` → `PushResult`. Reason: `conflict | network | invalid | server | unauthorized`.
-- `pushWithRetry(...)` → exponential backoff (3 attempts, 400ms × 2^i), chỉ retry `network`/`server`, không retry `conflict`/`invalid`/`unauthorized`.
+**`api.ts`**: pure functions wrap `fetch`, generic theo `BlobStore<T>` (`{ param, normalise, parse }`): `GROUP_STORE` (AppData) và `PERSONAL_STORE` (PersonalData, ở `features/personal/ledger.ts`).
+- `fetchGroup(store, code, { ifNoneMatch? })` → `FetchOkData | FetchNotModified | FetchErr`. Reason: `network | invalid | server`.
+- `pushGroup(store, code, data, etag, { force?, create? })` → `PushResult`. Reason: `conflict | network | invalid | server | exists`.
+- `pushWithRetry(store, ...)` → exponential backoff (3 attempts, 400ms × 2^i), chỉ retry `network`/`server`, không retry `conflict`/`invalid`/`exists`.
 - `GROUP_CODE_RE` + `normaliseGroupCode(raw)` để chuẩn hoá.
 
-**`useGroupSync.ts`**: hook trả về `GroupSync` object — single source of truth cho sync state.
+**`useGroupSync.ts`**: hook generic `useGroupSync<T>({ store, data, applyRemoteData })` trả về `GroupSync<T>` — single source of truth cho sync state. `App.tsx` chạy 2 instance: `sync` (nhóm) và `personal` (sổ cá nhân); `groupCode` của instance cá nhân là hash.
 - State: `{ groupCode, etag, lastSyncedAt, status, conflict, online, pendingDirty }`.
 - `status: 'idle' | 'loading' | 'saving' | 'synced' | 'offline' | 'error' | 'conflict'`.
-- Actions: `joinGroup(code)`, `createGroup(code, seed, createToken)`, `leaveGroup()`, `pushNow()`, `pullNow()`, `resolveConflictPull()`, `resolveConflictOverwrite()`.
+- Actions: `joinGroup(code)`, `createGroup(code, seed)`, `leaveGroup()`, `pushNow()`, `pullNow()`, `resolveConflictPull()`, `resolveConflictOverwrite()`.
 - **Push**: debounce 800ms, single in-flight (chain promise), clear `dirty` chỉ khi snapshot không đổi sau push.
 - **Pull**: polling 5s khi `session && document.visibilityState === 'visible'`. Cũng pull on `window.focus`. Nếu local đang dirty → KHÔNG overwrite (hold đến push xong).
 - **Conflict**: PUT 409 → fetch server state → set `conflict: { serverEtag, serverData }`. UI hiện modal cho user chọn pull (mất diff local) hoặc overwrite (force PUT không If-Match).
 - **Online tracking**: `online`/`offline` window events; flush pending push khi online lại.
 
-**`identity.ts`**: per-group — key `split-money:identity:<groupCode>` ở localStorage, giá trị JSON `{ member, entryMode }` (`entryMode`: `"quick" | "form"`, cách nhập user chọn). Bản cũ lưu chuỗi tên trần → vẫn đọc được (chỉ coi là JSON khi parse ra object có `member`). Đây là thứ duy nhất còn lưu localStorage.
+**`features/personal/ledger.ts`**: `personalKey(password)` = SHA-256 hex của `"chia-tien-di:" + password.normalize("NFC")` (NFC để bàn phím khác nhau gõ cùng mật khẩu tiếng Việt ra cùng hash). Mật khẩu gốc không rời browser. Cần `crypto.subtle` → chỉ chạy trên https/localhost. Mật khẩu: không giới hạn độ dài (chỉ cần không trống), phân biệt hoa thường, không trim. Trùng mật khẩu = chung sổ; quên = mất dữ liệu (user đã chấp nhận).
+
+**`identity.ts`**: per-group — key `split-money:identity:<groupCode>` ở localStorage, giá trị JSON `{ member, entryMode }` (`entryMode`: `"quick" | "form"`, cách nhập user chọn). Bản cũ lưu chuỗi tên trần → vẫn đọc được (chỉ coi là JSON khi parse ra object có `member`).
+
+**localStorage keys** (ngoài identity): `split-money:personal` = hash sổ cá nhân đang đăng nhập (user đồng ý "nhớ trên máy", xoá khi Đăng xuất); `split-money:welcome-tab` = tab Cá nhân/Nhóm chọn gần nhất.
 
 ### Bootstrap flow (`App.tsx`)
-1. Đọc `?group=<code>` từ URL khi mount. Nếu có → `sync.joinGroup(invite)` (bootstrapping spinner).
-2. Sau bootstrap: nếu `sync.groupCode && data` → render `Dashboard`; ngược lại → `WelcomeScreen`.
+1. Đọc `?group=<code>` từ URL khi mount. Nếu có → `sync.joinGroup(invite)` (bootstrapping spinner). Nếu không có mà localStorage có `split-money:personal` → `personal.joinGroup(key)`; `not_found` thì xoá key, lỗi mạng thì giữ key để reload thử lại. Link mời luôn ưu tiên hơn sổ cá nhân đã nhớ.
+2. Sau bootstrap: nhóm có session → `Dashboard`; sổ cá nhân có session → `PersonalDashboard`; ngược lại → `WelcomeScreen` (lỗi bootstrap truyền vào `initialError: { tab, message }`).
 3. Mirror `sync.groupCode` lên URL bằng `history.replaceState` (không push history).
 4. `reset()` = `sync.leaveGroup()` + `setData(null)` + `setWelcomeError(null)` — dọn sạch state. Đây là hành vi "rời nhóm".
 
@@ -174,7 +193,8 @@ Một function duy nhất, route theo method:
 ## 9. Gotchas / non-obvious behavior
 
 - **Không có persistent localStorage cho `data`**: cũ có nhưng đã bỏ. Chỉ còn `split-money:identity:<code>` cho danh tính. Reload mất tab → load lại từ blob qua `?group=`.
-- **Welcome có cổng mật khẩu**: trang `/` chỉ có thông tin app + ô mật khẩu (check ở client cho UX, cùng danh sách với server). Qua cổng mới thấy Tạo nhóm / Vào nhóm bằng mã (nhận mã hoặc link mời). Mật khẩu ở cổng được gửi làm `createToken`. Link mời `?group=` vào thẳng nhóm, không qua cổng.
+- **Welcome**: trang `/` có switch **Cá nhân | Nhóm**. Cá nhân: Đăng nhập (1 ô mật khẩu) + Tạo sổ (mật khẩu + nhập lại). Nhóm: nút Tạo nhóm → trang thành viên (không cần mật khẩu) + Vào nhóm bằng mã/link. Link mời `?group=` vào thẳng nhóm.
+- **Sổ cá nhân**: không có thành viên, người chi/chia, ai trả ai, số dư, chốt tuần, link mời. Lịch dùng chung `MonthCalendar` với prop `incomes` (dòng thu xanh dưới dòng chi đỏ; cột tuần không bấm được khi không truyền `onPickWeek`). Chỉ có kiểu Nhập nhanh, nút Chi|Thu (mặc định Chi, giữ loại vừa chọn cho khoản tiếp theo).
 - **Polling 5s** (`POLL_INTERVAL_MS` trong `useGroupSync.ts`) — không phải 15s như prompt gốc. Đã giảm xuống cho responsiveness.
 - **Push debounce 800ms** — sửa nhanh nhiều lần chỉ tốn 1 PUT cuối.
 - **`parseAppData`** ở `lib/storage.ts` migrate cả format legacy Python (key `"Tuần X (DD/MM/YYYY)"`, day label tiếng Việt) → schema mới. Khi sửa schema phải cập nhật cả nhánh legacy.
@@ -183,7 +203,7 @@ Một function duy nhất, route theo method:
 - **Bàn phím iOS**: `Sheet` đặt overlay theo `visualViewport` (top/height). Trong `DaySheet`, vùng header + danh sách có `shrink-[1000]` để co trước, giữ hàng chip + ô nhập luôn thấy được; đừng đặt `shrink-0` cho phần gợi ý/picker trong `QuickEntry`.
 - **`resolveConflictPull`** là async: nếu lúc conflict chưa lấy được bản server (`serverData` null) thì fetch lại trước khi áp dụng; fetch fail thì giữ dialog conflict.
 - **Conflict UI** trong Dashboard: render qua prop `conflict` của Dashboard, không phải state nội bộ. Resolved qua `onResolveConflictPull` / `onResolveConflictOverwrite`.
-- **Trạng thái sync** ở header `Dashboard.tsx` là text + chấm màu (`role="status"`), không phải nút. Menu (dropdown) có: Thành viên, Đồng bộ ngay, Đẩy thay đổi (chỉ khi dirty), Sao chép link mời, Tải dữ liệu, Rời nhóm.
+- **Trạng thái sync** ở header `Dashboard.tsx` là text + chấm màu (`role="status"`), không phải nút. Menu (dropdown, `components/Menu.tsx`) có: Thành viên, Đồng bộ ngay, Đẩy thay đổi (chỉ khi dirty), Sao chép link mời, Tải dữ liệu, Rời nhóm. Menu sổ cá nhân: Đồng bộ ngay, Đẩy thay đổi, Tải dữ liệu, Đăng xuất.
 
 ## 10. Khi user yêu cầu việc gì — heuristic nhanh
 
@@ -195,7 +215,8 @@ Một function duy nhất, route theo method:
 | Sửa luồng nhập | `DaySheet.tsx`, `QuickEntry.tsx`, `FullEntryForm.tsx`, `suggestions.ts` |
 | Thêm action sync mới | `features/sync/api.ts` + `useGroupSync.ts` + UI ở `Dashboard.tsx` |
 | Đổi UX header / menu | `Dashboard.tsx` (menu đã được consolidate vào 1 dropdown duy nhất) |
-| Đổi UX welcome / mật khẩu | `WelcomeScreen.tsx`, `App.tsx` (bootstrap flow); mật khẩu: cả `netlify/functions/data.ts` + `dev/mockNetlifyData.ts` |
+| Đổi UX welcome / đăng nhập cá nhân | `WelcomeScreen.tsx`, `App.tsx` (bootstrap flow), `features/personal/ledger.ts` |
+| Sửa sổ cá nhân | `screens/PersonalDashboard.tsx`, `features/personal/*`, `types.ts` (`Entry`), `MonthCalendar.tsx` (`incomes`) |
 | Sửa backend behavior | `netlify/functions/data.ts` — nhớ sync regex/contract với `features/sync/api.ts` |
 | Thêm migration data cũ | `lib/storage.ts` `convertLegacy` |
 
@@ -205,7 +226,7 @@ Một function duy nhất, route theo method:
 - Không thêm state library hay routing library.
 - Không đổi sang i18n framework — copy hardcode tiếng Việt.
 - Không thêm authentication thật (mã nhóm = passphrase là design choice).
-- Không lưu lại localStorage cho `data` — đã bỏ chủ ý. Tuỳ chọn UI theo nhóm thì gộp vào identity record, không tạo key mới.
+- Không lưu lại localStorage cho `data` (cả nhóm lẫn sổ cá nhân) — đã bỏ chủ ý. Tuỳ chọn UI theo nhóm thì gộp vào identity record, không tạo key mới. Ngoại lệ đã được duyệt: `split-money:personal`, `split-money:welcome-tab`.
 - Không tạo file `.md` document mới trừ khi user bảo. Folder `prompts/` chỉ chứa file context cho Claude.
 - Không add comment giải thích WHAT — chỉ WHY khi non-obvious.
 

@@ -1,5 +1,5 @@
 import { formatDateISO } from "../features/expenses/week";
-import type { AppData, Expense } from "../types";
+import type { AppData, Expense, PersonalData } from "../types";
 
 const DAY_OFFSET: Record<string, number> = {
   "Thứ 2": 0,
@@ -113,7 +113,7 @@ export function dropInvalidExpenses(data: AppData): { data: AppData; dropped: nu
   return { data: { ...data, expenses }, dropped: data.expenses.length - expenses.length };
 }
 
-export function downloadAppData(data: AppData, filename = "split-money.json") {
+export function downloadAppData(data: AppData | PersonalData, filename = "split-money.json") {
   const json = JSON.stringify(data, null, 2);
   const blob = new Blob([json], { type: "application/json" });
   const url = URL.createObjectURL(blob);
