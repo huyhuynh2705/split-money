@@ -1,25 +1,17 @@
 import { getStore } from "@netlify/blobs";
 
-const STORE_NAME = "split-money-groups";
+const GROUP_STORE = "split-money-groups";
+const PERSONAL_STORE = "split-money-personal";
 const GROUP_RE = /^[a-z0-9_-]{3,64}$/;
-const CREATE_PASSPHRASES = new Set(["expecto patronum", "expecto-patronum"]);
+// Personal ledgers are keyed by the SHA-256 hex of the password, computed in the browser.
+const PERSONAL_RE = /^[a-f0-9]{64}$/;
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, If-Match, If-None-Match, X-Create-Token",
+  "Access-Control-Allow-Headers": "Content-Type, If-Match, If-None-Match",
   "Access-Control-Expose-Headers": "ETag",
 };
-
-function isValidCreateToken(raw: string): boolean {
-  let token = raw;
-  try {
-    token = decodeURIComponent(raw);
-  } catch {
-    return false;
-  }
-  return CREATE_PASSPHRASES.has(token.trim().toLowerCase());
-}
 
 function json(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -49,10 +41,10 @@ function hashEtag(text: string): string {
   return `"${(h >>> 0).toString(16)}-${text.length.toString(16)}"`;
 }
 
-function normaliseGroup(raw: string | null | undefined): string | null {
+function normaliseKey(raw: string | null | undefined, re: RegExp): string | null {
   if (!raw) return null;
   const code = raw.trim().toLowerCase();
-  if (!GROUP_RE.test(code)) return null;
+  if (!re.test(code)) return null;
   return code;
 }
 
@@ -62,15 +54,18 @@ export default async (req: Request): Promise<Response> => {
   }
 
   const url = new URL(req.url);
-  const code = normaliseGroup(url.searchParams.get("group"));
+  const personal = url.searchParams.has("personal");
+  const code = personal
+    ? normaliseKey(url.searchParams.get("personal"), PERSONAL_RE)
+    : normaliseKey(url.searchParams.get("group"), GROUP_RE);
   if (!code) {
     return json(
-      { error: "invalid_group", message: "Mã nhóm không hợp lệ." },
+      { error: "invalid_group", message: "Mã không hợp lệ." },
       { status: 400 },
     );
   }
 
-  const store = getStore({ name: STORE_NAME, consistency: "strong" });
+  const store = getStore({ name: personal ? PERSONAL_STORE : GROUP_STORE, consistency: "strong" });
 
   try {
     if (req.method === "GET") {
@@ -109,7 +104,7 @@ export default async (req: Request): Promise<Response> => {
       }
       if (!parsed || typeof parsed !== "object") {
         return json(
-          { error: "invalid_body", message: "Body phải là object AppData." },
+          { error: "invalid_body", message: "Body phải là object." },
           { status: 400 },
         );
       }
@@ -129,19 +124,12 @@ export default async (req: Request): Promise<Response> => {
             { status: 409 },
           );
         }
-      } else if (current == null) {
-        // Creating a new blob requires the soft-auth date token.
-        const token = req.headers.get("X-Create-Token") ?? "";
-        if (!isValidCreateToken(token)) {
-          return json(
-            {
-              error: "missing_create_token",
-              message:
-                "Mật khẩu tạo nhóm không đúng.",
-            },
-            { status: 403 },
-          );
-        }
+      } else if (req.headers.get("If-None-Match") === "*" && current != null) {
+        // Create-only write: never overwrite an existing group or ledger.
+        return json(
+          { error: "exists", message: "Đã tồn tại." },
+          { status: 412 },
+        );
       }
 
       const normalised = JSON.stringify(parsed);

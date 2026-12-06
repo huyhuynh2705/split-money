@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Icon, { type IconName } from "../components/Icon";
-import Sheet, { SheetHeader } from "../components/Sheet";
+import { useCallback, useMemo, useRef, useState } from "react";
+import Icon from "../components/Icon";
+import Menu, { type MenuItem } from "../components/Menu";
 import BalancesSummary from "../features/balances/BalancesSummary";
 import HeroBalance from "../features/balances/HeroBalance";
 import SettlementsList from "../features/balances/SettlementsList";
@@ -10,19 +10,11 @@ import MonthCalendar from "../features/calendar/MonthCalendar";
 import DaySheet from "../features/expenses/DaySheet";
 import { formatDateISO, getWeekKey, parseDate } from "../features/expenses/week";
 import MembersModal from "../features/members/MembersModal";
-import type { SyncStatus } from "../features/sync/api";
+import ConflictSheet from "../features/sync/ConflictSheet";
 import { getEntryMode, setEntryMode, type EntryMode } from "../features/sync/identity";
+import { syncStatusText, TONE_DOT, type SyncInfo } from "../features/sync/status";
 import { downloadAppData } from "../lib/storage";
 import type { AppData, Expense } from "../types";
-
-type SyncInfo = {
-  groupCode: string | null;
-  etag: string | null;
-  lastSyncedAt: number | null;
-  status: SyncStatus;
-  online: boolean;
-  pendingDirty: boolean;
-};
 
 type ConflictInfo = {
   serverEtag: string | null;
@@ -41,37 +33,6 @@ type Props = {
   onResolveConflictPull?: () => Promise<void> | void;
   onResolveConflictOverwrite?: () => Promise<void> | void;
 };
-
-type Tone = "good" | "warn" | "bad";
-
-function formatTime(ts: number | null): string {
-  if (!ts) return "—";
-  return new Date(ts).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
-}
-
-function syncStatusText(sync: SyncInfo): { text: string; tone: Tone } {
-  if (!sync.online) return { text: "Mất mạng", tone: "bad" };
-  switch (sync.status) {
-    case "saving":
-      return { text: "Đang lưu…", tone: "warn" };
-    case "loading":
-      return { text: "Đang tải…", tone: "warn" };
-    case "conflict":
-      return { text: "Xung đột dữ liệu", tone: "bad" };
-    case "error":
-      return { text: "Lỗi đồng bộ", tone: "bad" };
-    case "offline":
-      return { text: "Không kết nối được", tone: "bad" };
-    case "synced":
-      return { text: `Đã đồng bộ ${formatTime(sync.lastSyncedAt)}`, tone: "good" };
-    case "idle":
-    default:
-      if (sync.pendingDirty) return { text: "Chưa đồng bộ", tone: "warn" };
-      return { text: sync.lastSyncedAt ? `Đã đồng bộ ${formatTime(sync.lastSyncedAt)}` : "Sẵn sàng", tone: "good" };
-  }
-}
-
-const TONE_DOT: Record<Tone, string> = { good: "bg-pos", warn: "bg-warn", bad: "bg-acc" };
 
 export default function Dashboard({
   data,
@@ -95,34 +56,15 @@ export default function Dashboard({
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [selectedWeek, setSelectedWeek] = useState<string | null>(null);
   const [showMembers, setShowMembers] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [conflictBusy, setConflictBusy] = useState(false);
   const [entryMode, setEntryModeState] = useState<EntryMode>(() => (groupCode ? getEntryMode(groupCode) : "quick"));
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(null), 2200);
   }, []);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
-    };
-    window.addEventListener("pointerdown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("pointerdown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [menuOpen]);
 
   const doneSet = useMemo(() => new Set(data.doneWeeks), [data.doneWeeks]);
   const pendingExpenses = useMemo(
@@ -211,7 +153,7 @@ export default function Dashboard({
 
   const status = sync ? syncStatusText(sync) : null;
 
-  const menuItems: { icon: IconName; label: string; onClick: () => void; danger?: boolean; hidden?: boolean }[] = [
+  const menuItems: MenuItem[] = [
     { icon: "users", label: `Thành viên (${data.members.length})`, onClick: () => setShowMembers(true) },
     { icon: "refresh", label: "Đồng bộ ngay", onClick: () => void onSyncNow?.(), hidden: !sync },
     { icon: "upload", label: "Đẩy thay đổi", onClick: () => void onPushNow?.(), hidden: !sync?.pendingDirty },
@@ -226,15 +168,6 @@ export default function Dashboard({
       },
     },
   ];
-
-  const resolve = async (fn?: () => Promise<void> | void) => {
-    setConflictBusy(true);
-    try {
-      await fn?.();
-    } finally {
-      setConflictBusy(false);
-    }
-  };
 
   return (
     <div className="min-h-full bg-paper text-ink">
@@ -266,39 +199,7 @@ export default function Dashboard({
             >
               <Icon name="users" />
             </button>
-            <div className="relative" ref={menuRef}>
-              <button
-                type="button"
-                onClick={() => setMenuOpen((v) => !v)}
-                aria-label="Mở menu"
-                aria-expanded={menuOpen}
-                className="grid size-10 place-items-center rounded-full"
-              >
-                <Icon name="menu" />
-              </button>
-              {menuOpen && (
-                <div className="absolute right-0 top-11 z-30 w-60 overflow-hidden rounded-xl border border-line bg-sheet py-1 shadow-[0_12px_32px_rgba(29,27,23,0.16)]">
-                  {menuItems
-                    .filter((it) => !it.hidden)
-                    .map((it) => (
-                      <button
-                        key={it.label}
-                        type="button"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          it.onClick();
-                        }}
-                        className={`flex h-11 w-full items-center gap-3 px-4 text-left text-[15px] hover:bg-chip ${
-                          it.danger ? "mt-1 border-t border-line text-acc" : ""
-                        }`}
-                      >
-                        <Icon name={it.icon} size={18} className={it.danger ? "" : "text-mut"} />
-                        {it.label}
-                      </button>
-                    ))}
-                </div>
-              )}
-            </div>
+            <Menu items={menuItems} />
           </div>
         </header>
 
@@ -408,37 +309,11 @@ export default function Dashboard({
       )}
 
       {conflict && (
-        <Sheet label="Xung đột đồng bộ">
-          <SheetHeader title="Xung đột đồng bộ" />
-          <div className="min-h-0 flex-1 overflow-y-auto px-[18px] pb-3 text-sm leading-relaxed">
-            <p className="text-mut">Người khác trong nhóm vừa cập nhật dữ liệu trước bạn. Bạn muốn:</p>
-            <p className="mt-3">
-              <b className="font-semibold">Tải bản mới</b> — dùng dữ liệu trên server, các thay đổi chưa đẩy của bạn sẽ
-              mất.
-            </p>
-            <p className="mt-2">
-              <b className="font-semibold">Ghi đè</b> — đẩy dữ liệu của bạn lên, đè bản người khác vừa lưu.
-            </p>
-          </div>
-          <div className="flex shrink-0 gap-2 border-t border-line px-[18px] pb-[18px] pt-3">
-            <button
-              type="button"
-              disabled={conflictBusy}
-              onClick={() => void resolve(onResolveConflictPull)}
-              className="h-[52px] flex-1 rounded-xl border border-line font-semibold disabled:opacity-40"
-            >
-              Tải bản mới
-            </button>
-            <button
-              type="button"
-              disabled={conflictBusy}
-              onClick={() => void resolve(onResolveConflictOverwrite)}
-              className="h-[52px] flex-1 rounded-xl bg-acc font-semibold text-paper disabled:opacity-40"
-            >
-              Ghi đè
-            </button>
-          </div>
-        </Sheet>
+        <ConflictSheet
+          who="Người khác trong nhóm"
+          onPull={onResolveConflictPull}
+          onOverwrite={onResolveConflictOverwrite}
+        />
       )}
 
       {toast && (

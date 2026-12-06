@@ -23,3 +23,17 @@ export type Settlement = {
   to: string;
   amount: number;
 };
+
+export type EntryKind = "chi" | "thu";
+
+export type Entry = {
+  id: string;
+  date: string; // ISO YYYY-MM-DD
+  kind: EntryKind;
+  amount: number;
+  note: string;
+};
+
+export type PersonalData = {
+  entries: Entry[];
+};

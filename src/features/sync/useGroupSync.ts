@@ -3,6 +3,7 @@ import type { AppData } from "../../types";
 import {
   fetchGroup,
   pushWithRetry,
+  type BlobStore,
   type SyncSession,
   type SyncStatus,
 } from "./api";
@@ -10,41 +11,37 @@ import {
 const POLL_INTERVAL_MS = 5_000;
 const PUSH_DEBOUNCE_MS = 800;
 
-export type ConflictState = {
+export type ConflictState<T = AppData> = {
   serverEtag: string | null;
-  serverData: AppData | null;
+  serverData: T | null;
 };
 
-export type JoinResult =
-  | { ok: true; data: AppData }
+export type JoinResult<T = AppData> =
+  | { ok: true; data: T }
   | {
       ok: false;
       reason: "invalid" | "not_found" | "network" | "server";
       message?: string;
     };
 
-export type CreateResult =
-  | { ok: true; data: AppData }
+export type CreateResult<T = AppData> =
+  | { ok: true; data: T }
   | {
       ok: false;
-      reason: "invalid" | "exists" | "network" | "server" | "unauthorized";
+      reason: "invalid" | "exists" | "network" | "server";
       message?: string;
     };
 
-export type GroupSync = {
+export type GroupSync<T = AppData> = {
   groupCode: string | null;
   etag: string | null;
   lastSyncedAt: number | null;
   status: SyncStatus;
-  conflict: ConflictState | null;
+  conflict: ConflictState<T> | null;
   online: boolean;
   pendingDirty: boolean;
-  joinGroup: (code: string) => Promise<JoinResult>;
-  createGroup: (
-    code: string,
-    seed: AppData,
-    createToken: string,
-  ) => Promise<CreateResult>;
+  joinGroup: (code: string) => Promise<JoinResult<T>>;
+  createGroup: (code: string, seed: T) => Promise<CreateResult<T>>;
   leaveGroup: () => void;
   pushNow: () => Promise<void>;
   pullNow: () => Promise<void>;
@@ -52,18 +49,20 @@ export type GroupSync = {
   resolveConflictOverwrite: () => Promise<void>;
 };
 
-type UseGroupSyncArgs = {
-  data: AppData | null;
-  applyRemoteData: (d: AppData) => void;
+type UseGroupSyncArgs<T> = {
+  store: BlobStore<T>;
+  data: T | null;
+  applyRemoteData: (d: T) => void;
 };
 
-export function useGroupSync({
+export function useGroupSync<T>({
+  store,
   data,
   applyRemoteData,
-}: UseGroupSyncArgs): GroupSync {
+}: UseGroupSyncArgs<T>): GroupSync<T> {
   const [session, setSession] = useState<SyncSession | null>(null);
   const [status, setStatus] = useState<SyncStatus>("idle");
-  const [conflict, setConflict] = useState<ConflictState | null>(null);
+  const [conflict, setConflict] = useState<ConflictState<T> | null>(null);
   const [online, setOnline] = useState(() =>
     typeof navigator === "undefined" ? true : navigator.onLine,
   );
@@ -72,7 +71,7 @@ export function useGroupSync({
     typeof document === "undefined" ? true : document.visibilityState === "visible",
   );
 
-  const dataRef = useRef<AppData | null>(data);
+  const dataRef = useRef<T | null>(data);
   const sessionRef = useRef<SyncSession | null>(session);
   const dirtyRef = useRef(false);
   const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -175,6 +174,7 @@ export function useGroupSync({
       setStatus("saving");
       const snapshot = JSON.stringify(current);
       const result = await pushWithRetry(
+        store,
         sess.groupCode,
         current,
         sess.etag,
@@ -196,7 +196,7 @@ export function useGroupSync({
       } else if (result.reason === "conflict") {
         // Pull server state to show user.
         setStatus("conflict");
-        const fetched = await fetchGroup(sess.groupCode);
+        const fetched = await fetchGroup(store, sess.groupCode);
         if (fetched.ok) {
           setConflict({
             serverEtag: fetched.etag,
@@ -219,14 +219,14 @@ export function useGroupSync({
         inFlightPushRef.current = null;
       }
     }
-  }, [updateSession]);
+  }, [store, updateSession]);
 
   const doPull = useCallback(
     async (silent: boolean) => {
       const sess = sessionRef.current;
       if (!sess) return;
       if (!silent) setStatus("loading");
-      const result = await fetchGroup(sess.groupCode, {
+      const result = await fetchGroup(store, sess.groupCode, {
         ifNoneMatch: sess.etag,
       });
       if (!result.ok) {
@@ -270,17 +270,17 @@ export function useGroupSync({
       updateSession(next);
       setStatus("synced");
     },
-    [applyRemoteData, updateSession],
+    [applyRemoteData, store, updateSession],
   );
 
-  const joinGroup: GroupSync["joinGroup"] = useCallback(
+  const joinGroup: GroupSync<T>["joinGroup"] = useCallback(
     async (rawCode) => {
-      const code = rawCode.trim().toLowerCase();
-      if (!/^[a-z0-9_-]{3,64}$/.test(code)) {
+      const code = store.normalise(rawCode);
+      if (!code) {
         return { ok: false, reason: "invalid" };
       }
       setStatus("loading");
-      const fetched = await fetchGroup(code);
+      const fetched = await fetchGroup(store, code);
       if (!fetched.ok) {
         if (fetched.reason === "network") {
           setStatus("offline");
@@ -306,20 +306,17 @@ export function useGroupSync({
       setStatus("synced");
       return { ok: true, data: fetched.data };
     },
-    [applyRemoteData, updateSession],
+    [applyRemoteData, store, updateSession],
   );
 
-  const createGroup: GroupSync["createGroup"] = useCallback(
-    async (rawCode, seed, createToken) => {
-      const code = rawCode.trim().toLowerCase();
-      if (!/^[a-z0-9_-]{3,64}$/.test(code)) {
+  const createGroup: GroupSync<T>["createGroup"] = useCallback(
+    async (rawCode, seed) => {
+      const code = store.normalise(rawCode);
+      if (!code) {
         return { ok: false, reason: "invalid" };
       }
-      if (!createToken.trim()) {
-        return { ok: false, reason: "unauthorized" };
-      }
       setStatus("loading");
-      const fetched = await fetchGroup(code);
+      const fetched = await fetchGroup(store, code);
       if (!fetched.ok) {
         if (fetched.reason === "network") {
           setStatus("offline");
@@ -332,18 +329,18 @@ export function useGroupSync({
         setStatus("idle");
         return { ok: false, reason: "exists" };
       }
-      const pushed = await pushWithRetry(code, seed, null, {
+      const pushed = await pushWithRetry(store, code, seed, null, {
         force: true,
-        createToken,
+        create: true,
       });
       if (!pushed.ok) {
         if (pushed.reason === "network") {
           setStatus("offline");
           return { ok: false, reason: "network" };
         }
-        if (pushed.reason === "unauthorized") {
+        if (pushed.reason === "exists") {
           setStatus("idle");
-          return { ok: false, reason: "unauthorized" };
+          return { ok: false, reason: "exists" };
         }
         setStatus("error");
         return { ok: false, reason: "server" };
@@ -361,7 +358,7 @@ export function useGroupSync({
       setStatus("synced");
       return { ok: true, data: seed };
     },
-    [applyRemoteData, updateSession],
+    [applyRemoteData, store, updateSession],
   );
 
   const leaveGroup = useCallback(() => {
@@ -395,7 +392,7 @@ export function useGroupSync({
     // silently overwrite the other person's change, so fetch the real server copy first.
     if (!serverData) {
       if (!sess) return;
-      const fetched = await fetchGroup(sess.groupCode);
+      const fetched = await fetchGroup(store, sess.groupCode);
       if (!fetched.ok || !fetched.data) {
         setStatus(fetched.ok || fetched.reason !== "network" ? "error" : "offline");
         return;
@@ -416,7 +413,7 @@ export function useGroupSync({
     setPendingDirty(false);
     setConflict(null);
     setStatus("synced");
-  }, [applyRemoteData, conflict, updateSession]);
+  }, [applyRemoteData, conflict, store, updateSession]);
 
   const resolveConflictOverwrite = useCallback(async () => {
     const sess = sessionRef.current;
@@ -426,7 +423,7 @@ export function useGroupSync({
       return;
     }
     setStatus("saving");
-    const result = await pushWithRetry(sess.groupCode, current, null, {
+    const result = await pushWithRetry(store, sess.groupCode, current, null, {
       force: true,
     });
     if (result.ok) {
@@ -445,7 +442,7 @@ export function useGroupSync({
     } else {
       setStatus("error");
     }
-  }, [updateSession]);
+  }, [store, updateSession]);
 
   return {
     groupCode: session?.groupCode ?? null,
