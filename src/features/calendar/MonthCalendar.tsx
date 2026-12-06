@@ -11,6 +11,8 @@ type Props = {
   expenses: Amount[];
   // Personal ledger: income shown as a second, green line under spending.
   incomes?: Amount[];
+  // Days with a recorded actual balance (personal ledger).
+  markedDays?: Set<string>;
   doneWeeks: Set<string>;
   onPickDay: (iso: string) => void;
   onPickWeek?: (weekStart: string) => void;
@@ -39,6 +41,7 @@ export default function MonthCalendar({
   selectedDate,
   expenses,
   incomes,
+  markedDays,
   doneWeeks,
   onPickDay,
   onPickWeek,
@@ -83,7 +86,7 @@ export default function MonthCalendar({
                   key={iso}
                   type="button"
                   onClick={() => onPickDay(iso)}
-                  aria-label={`${formatDayTitle(iso)}${total ? `, ${income ? "chi " : ""}${formatVND(total)}` : ""}${
+                  aria-label={`${formatDayTitle(iso)}${markedDays?.has(iso) ? ", có mốc số dư" : ""}${total ? `, ${income ? "chi " : ""}${formatVND(total)}` : ""}${
                     dayIncome ? `, thu ${formatVND(dayIncome)}` : ""
                   }`}
                   aria-pressed={selected}
@@ -92,11 +95,14 @@ export default function MonthCalendar({
                   }`}
                 >
                   <span
-                    className={`grid size-[30px] place-items-center rounded-full font-serif text-base ${
+                    className={`relative grid size-[30px] place-items-center rounded-full font-serif text-base ${
                       selected ? "bg-ink text-paper" : outside ? "text-faint" : ""
                     } ${isToday && !selected ? "shadow-[inset_0_0_0_1.5px_var(--color-ink)]" : ""}`}
                   >
                     {d.getDate()}
+                    {markedDays?.has(iso) && (
+                      <span aria-hidden className="absolute -right-0.5 -top-0.5 size-[7px] rounded-full bg-warn ring-2 ring-paper" />
+                    )}
                   </span>
                   <span
                     className={`num min-h-[13px] whitespace-nowrap text-[10.5px] font-semibold tracking-tight ${

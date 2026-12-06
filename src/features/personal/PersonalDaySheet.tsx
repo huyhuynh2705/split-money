@@ -1,39 +1,64 @@
 import { useMemo, useRef, useState, type TouchEvent } from "react";
+import ChoiceChip from "../../components/ChoiceChip";
 import Icon from "../../components/Icon";
 import Sheet, { SheetHeader } from "../../components/Sheet";
 import { newId } from "../../lib/storage";
-import type { Entry, EntryKind } from "../../types";
+import type { Account, Entry, EntryKind } from "../../types";
 import { formatVND } from "../balances/settlement";
 import { normalize, parseQuickLine } from "../expenses/suggestions";
 import { formatDayTitle, getISOWeek, parseDate } from "../expenses/week";
+import DayPicker from "./DayPicker";
+import { getLastAccount, saveLastAccount } from "./ledger";
 
 type Props = {
   date: string;
   entries: Entry[];
-  onUpsert: (e: Entry) => void;
+  accounts: Account[];
+  onAdd: (entries: Entry[]) => void;
+  onUpdate: (e: Entry) => void;
   onDelete: (id: string) => void;
   onShiftDay: (delta: number) => void;
   onClose: () => void;
   notify: (msg: string) => void;
 };
 
-type Draft = { id: string | null; date: string; kind: EntryKind; line: string };
+type Draft = {
+  id: string | null;
+  date: string;
+  kind: EntryKind;
+  line: string;
+  accountId: string;
+  toAccountId: string;
+  days: string[]; // new entries only: every day the entry is added to
+};
+
+type Picker = "from" | "to" | "days" | null;
 
 const KINDS: [EntryKind, string][] = [
   ["chi", "Chi"],
   ["thu", "Thu"],
+  ["chuyen", "Chuyển"],
 ];
 
+type Match = { note: string; amount: number; accountId: string; toAccountId?: string };
+
 // Most frequent earlier entries of the same kind whose note contains what is typed.
-function suggest(entries: Entry[], kind: EntryKind, query: string, limit: number): { note: string; amount: number }[] {
+function suggest(entries: Entry[], kind: EntryKind, query: string, limit: number): Match[] {
   const q = normalize(query);
   if (!q) return [];
-  const rows = new Map<string, { note: string; amount: number; count: number; last: string }>();
+  const rows = new Map<string, Match & { count: number; last: string }>();
   for (const e of entries) {
     const note = e.note.trim();
     if (e.kind !== kind || !note || !normalize(note).includes(q)) continue;
-    const key = `${note}|${e.amount}`;
-    const row = rows.get(key) ?? { note, amount: e.amount, count: 0, last: "" };
+    const key = `${note}|${e.amount}|${e.accountId}|${e.toAccountId ?? ""}`;
+    const row = rows.get(key) ?? {
+      note,
+      amount: e.amount,
+      accountId: e.accountId,
+      toAccountId: e.toAccountId,
+      count: 0,
+      last: "",
+    };
     row.count++;
     if (e.date > row.last) row.last = e.date;
     rows.set(key, row);
@@ -43,18 +68,41 @@ function suggest(entries: Entry[], kind: EntryKind, query: string, limit: number
     .slice(0, limit);
 }
 
-export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, onShiftDay, onClose, notify }: Props) {
+export default function PersonalDaySheet({
+  date,
+  entries,
+  accounts,
+  onAdd,
+  onUpdate,
+  onDelete,
+  onShiftDay,
+  onClose,
+  notify,
+}: Props) {
   // Newest-added first; entries are appended on add.
   const dayEntries = useMemo(() => entries.filter((e) => e.date === date).reverse(), [entries, date]);
+  const visible = useMemo(() => accounts.filter((a) => !a.hidden), [accounts]);
+  const nameOf = (id: string | undefined) => accounts.find((a) => a.id === id)?.name ?? "Chưa gắn khoản";
+
+  const freshDraft = (d: string, kind: EntryKind = "chi"): Draft => {
+    const last = getLastAccount();
+    const from = visible.find((a) => a.id === last)?.id ?? visible[0]?.id ?? "";
+    const to = visible.find((a) => a.id !== from)?.id ?? "";
+    return { id: null, date: d, kind, line: "", accountId: from, toAccountId: to, days: [d] };
+  };
 
   // Draft lives here, not in app data, so the 5s sync poll replacing `entries` never wipes typing.
-  const [draft, setDraft] = useState<Draft>({ id: null, date, kind: "chi", line: "" });
+  const [draft, setDraft] = useState<Draft>(() => freshDraft(date));
+  const [picker, setPicker] = useState<Picker>(null);
 
   // Day changed via ‹ › or swipe: carry a half-typed new entry over; drop an in-progress edit.
+  // A hand-picked set of days stays as is; a single day follows the sheet.
   const [shownDate, setShownDate] = useState(date);
   if (shownDate !== date) {
     setShownDate(date);
-    setDraft(draft.id ? { id: null, date, kind: "chi", line: "" } : { ...draft, date });
+    setDraft(
+      draft.id ? freshDraft(date) : { ...draft, date, days: draft.days.length > 1 ? draft.days : [date] },
+    );
   }
 
   const touchStart = useRef<{ x: number; y: number } | null>(null);
@@ -81,10 +129,12 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
   // At most 2 matches, so the input stays above the keyboard.
   const matches = useMemo(
     () =>
-      suggest(entries, draft.kind, parsed.note, 2).filter(
-        (m) => !(m.note === parsed.note && m.amount === parsed.amount),
-      ),
-    [entries, draft.kind, parsed.note, parsed.amount],
+      picker
+        ? []
+        : suggest(entries, draft.kind, parsed.note, 2).filter(
+            (m) => !(m.note === parsed.note && m.amount === parsed.amount),
+          ),
+    [picker, entries, draft.kind, parsed.note, parsed.amount],
   );
 
   const dayChi = dayEntries.filter((e) => e.kind === "chi").reduce((s, e) => s + e.amount, 0);
@@ -94,11 +144,23 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
     .filter(Boolean)
     .join(" · ");
 
-  const resetDraft = () => setDraft({ id: null, date, kind: draft.kind, line: "" });
+  const resetDraft = () => {
+    setPicker(null);
+    setDraft(freshDraft(date, draft.kind));
+  };
 
   const save = () => {
     if (!parsed.amount) {
-      notify("Thêm số tiền ở cuối dòng, vd: ăn trưa 180");
+      notify("Thêm số tiền ở cuối dòng, vd: ăn trưa 45");
+      return;
+    }
+    const exists = (id: string) => accounts.some((a) => a.id === id);
+    if (!exists(draft.accountId)) {
+      notify("Chọn khoản tiền");
+      return;
+    }
+    if (draft.kind === "chuyen" && (!exists(draft.toAccountId) || draft.toAccountId === draft.accountId)) {
+      notify("Chọn khoản nhận khác khoản chuyển đi");
       return;
     }
     if (draft.id && !entries.some((e) => e.id === draft.id)) {
@@ -106,14 +168,30 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
       resetDraft();
       return;
     }
-    onUpsert({ id: draft.id ?? newId(), date: draft.date, kind: draft.kind, amount: parsed.amount, note: parsed.note });
-    notify(
-      !draft.id
-        ? `Đã lưu ${draft.kind} ${formatVND(parsed.amount)}`
-        : draft.date !== date
-          ? `Đã chuyển sang ${formatDayTitle(draft.date)}`
-          : "Đã cập nhật",
-    );
+    if (!draft.id && draft.days.length === 0) {
+      notify("Chọn ít nhất 1 ngày");
+      return;
+    }
+    const base = {
+      kind: draft.kind,
+      amount: parsed.amount,
+      note: parsed.note,
+      accountId: draft.accountId,
+      ...(draft.kind === "chuyen" ? { toAccountId: draft.toAccountId } : {}),
+    };
+    saveLastAccount(draft.accountId);
+    if (draft.id) {
+      onUpdate({ id: draft.id, date: draft.date, ...base });
+      notify(draft.date !== date ? `Đã chuyển sang ${formatDayTitle(draft.date)}` : "Đã cập nhật");
+    } else {
+      onAdd(draft.days.map((d) => ({ id: newId(), date: d, ...base })));
+      const label = draft.kind === "chuyen" ? "chuyển" : draft.kind;
+      notify(
+        draft.days.length > 1
+          ? `Đã lưu ${label} ${formatVND(parsed.amount)} vào ${draft.days.length} ngày`
+          : `Đã lưu ${label} ${formatVND(parsed.amount)}`,
+      );
+    }
     resetDraft();
   };
 
@@ -123,7 +201,11 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
     if (draft.id === e.id) resetDraft();
   };
 
+  const accountLabel = (e: Entry) =>
+    e.kind === "chuyen" ? `${nameOf(e.accountId)} → ${nameOf(e.toAccountId)}` : nameOf(e.accountId);
+
   const chip = "flex h-[38px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-sm";
+  const togglePicker = (p: Picker) => setPicker(picker === p ? null : p);
 
   return (
     <Sheet label={formatDayTitle(date)} onClose={onClose}>
@@ -146,18 +228,39 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
             return (
               <div
                 key={e.id}
-                className={`flex items-center gap-2 border-b border-line py-3 ${
+                className={`flex items-center gap-2 border-b border-line py-2.5 ${
                   editing ? "-mx-2.5 rounded-[10px] border-transparent bg-chip px-2.5" : ""
                 }`}
               >
-                <div className="min-w-0 flex-1 truncate text-[15px] font-medium">{e.note || "Không ghi chú"}</div>
-                <span className={`num font-serif text-base font-semibold ${e.kind === "thu" ? "text-pos" : ""}`}>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[15px] font-medium">{e.note || "Không ghi chú"}</div>
+                  <div className="mt-0.5 truncate text-[12.5px] text-mut">
+                    {e.kind === "chuyen" ? "Chuyển · " : ""}
+                    {accountLabel(e)}
+                  </div>
+                </div>
+                <span
+                  className={`num font-serif text-base font-semibold ${
+                    e.kind === "thu" ? "text-pos" : e.kind === "chuyen" ? "text-mut" : ""
+                  }`}
+                >
                   {e.kind === "thu" ? "+" : ""}
                   {formatVND(e.amount)}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setDraft({ id: e.id, date: e.date, kind: e.kind, line: `${e.note} ${e.amount}`.trim() })}
+                  onClick={() => {
+                    setPicker(null);
+                    setDraft({
+                      id: e.id,
+                      date: e.date,
+                      kind: e.kind,
+                      line: `${e.note} ${e.amount}`.trim(),
+                      accountId: e.accountId,
+                      toAccountId: e.toAccountId ?? visible.find((a) => a.id !== e.accountId)?.id ?? "",
+                      days: [e.date],
+                    });
+                  }}
                   aria-label={`Sửa ${e.note || "khoản"}`}
                   className="grid size-10 place-items-center rounded-full text-mut"
                 >
@@ -178,6 +281,7 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
       </div>
 
       <div className="flex min-h-0 flex-col border-t border-line bg-sheet px-3.5 pb-4 pt-2.5">
+        {/* Optional rows scroll on their own when space is tight, keeping chips + input visible. */}
         <div className="min-h-0 overflow-y-auto">
           {draft.id && (
             <>
@@ -205,24 +309,70 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
           {matches.length > 0 && (
             <div>
               <div className="mx-0.5 mb-1.5 text-xs text-mut">Khớp với khoản cũ</div>
-              {matches.map((m) => (
-                <button
-                  key={`${m.note}|${m.amount}`}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setDraft({ ...draft, line: `${m.note} ${m.amount}` })}
-                  className="mb-[5px] flex h-[46px] w-full items-center justify-between gap-2 rounded-xl bg-chip px-3.5 text-left text-[15px]"
-                >
-                  <span className="truncate">{m.note}</span>
-                  <span className="num whitespace-nowrap text-[13px] text-mut">{formatVND(m.amount)}</span>
-                </button>
-              ))}
+              {matches.map((m) => {
+                const usable = (id: string | undefined) => (visible.some((a) => a.id === id) ? id : undefined);
+                return (
+                  <button
+                    key={`${m.note}|${m.amount}|${m.accountId}|${m.toAccountId ?? ""}`}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        line: `${m.note} ${m.amount}`,
+                        accountId: usable(m.accountId) ?? draft.accountId,
+                        toAccountId: usable(m.toAccountId) ?? draft.toAccountId,
+                      })
+                    }
+                    className="mb-[5px] flex h-[46px] w-full items-center justify-between gap-2 rounded-xl bg-chip px-3.5 text-left text-[15px]"
+                  >
+                    <span className="truncate">{m.note}</span>
+                    <span className="num whitespace-nowrap text-[13px] text-mut">
+                      {formatVND(m.amount)} ·{" "}
+                      {draft.kind === "chuyen"
+                        ? `${nameOf(m.accountId)} → ${nameOf(m.toAccountId)}`
+                        : nameOf(m.accountId)}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
+          )}
+
+          {(picker === "from" || picker === "to") && (
+            <div>
+              <div className="mx-0.5 mb-1.5 text-xs text-mut">
+                {picker === "to" ? "Chuyển vào khoản nào?" : draft.kind === "chuyen" ? "Chuyển từ khoản nào?" : "Khoản tiền"}
+              </div>
+              <div className="flex flex-wrap gap-1.5 pb-2.5">
+                {visible.map((a) => (
+                  <ChoiceChip
+                    key={a.id}
+                    selected={(picker === "to" ? draft.toAccountId : draft.accountId) === a.id}
+                    onClick={() => {
+                      // Picking the account already on the other side of a transfer swaps the two.
+                      setDraft(
+                        picker === "to"
+                          ? { ...draft, toAccountId: a.id, accountId: a.id === draft.accountId ? draft.toAccountId : draft.accountId }
+                          : { ...draft, accountId: a.id, toAccountId: a.id === draft.toAccountId ? draft.accountId : draft.toAccountId },
+                      );
+                      setPicker(null);
+                    }}
+                  >
+                    {a.name}
+                  </ChoiceChip>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {picker === "days" && (
+            <DayPicker anchor={date} selected={draft.days} onChange={(days) => setDraft({ ...draft, days })} />
           )}
         </div>
 
         <div className="my-1 mb-2 flex shrink-0 items-center gap-1.5">
-          <div className="flex rounded-full bg-chip p-[3px]" role="radiogroup" aria-label="Loại khoản">
+          <div className="flex shrink-0 rounded-full bg-chip p-[3px]" role="radiogroup" aria-label="Loại khoản">
             {KINDS.map(([k, label]) => (
               <button
                 key={k}
@@ -230,7 +380,7 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
                 role="radio"
                 aria-checked={draft.kind === k}
                 onClick={() => setDraft({ ...draft, kind: k })}
-                className={`h-8 rounded-full px-4 text-sm ${
+                className={`h-8 rounded-full px-3 text-sm ${
                   draft.kind === k
                     ? `bg-sheet font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.1)] ${k === "thu" ? "text-pos" : ""}`
                     : "text-mut"
@@ -240,10 +390,42 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
               </button>
             ))}
           </div>
-          <span className={`${chip} border-line`}>
-            <span className="text-[12.5px] text-mut">Số tiền</span>
-            <span className="num">{parsed.amount ? formatVND(parsed.amount) : "—"}</span>
+          <span className="num ml-auto whitespace-nowrap text-sm text-mut">
+            {parsed.amount ? formatVND(parsed.amount) : ""}
           </span>
+        </div>
+
+        <div className="no-scrollbar mb-2 flex shrink-0 gap-1.5 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => togglePicker("from")}
+            aria-expanded={picker === "from"}
+            className={`${chip} bg-chip ${picker === "from" ? "border-ink" : "border-transparent"}`}
+          >
+            <span className="text-[12.5px] text-mut">{draft.kind === "chuyen" ? "Từ" : "Khoản"}</span>
+            {nameOf(draft.accountId)}
+          </button>
+          {draft.kind === "chuyen" && (
+            <button
+              type="button"
+              onClick={() => togglePicker("to")}
+              aria-expanded={picker === "to"}
+              className={`${chip} bg-chip ${picker === "to" ? "border-ink" : "border-transparent"}`}
+            >
+              <span className="text-[12.5px] text-mut">Đến</span>
+              {nameOf(draft.toAccountId)}
+            </button>
+          )}
+          {!draft.id && (
+            <button
+              type="button"
+              onClick={() => togglePicker("days")}
+              aria-expanded={picker === "days"}
+              className={`${chip} bg-chip ${picker === "days" ? "border-ink" : "border-transparent"}`}
+            >
+              {draft.days.length > 1 || draft.days[0] !== date ? `${draft.days.length} ngày` : "Nhiều ngày"}
+            </button>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-2 rounded-2xl border border-line bg-paper py-[5px] pl-3.5 pr-[5px] focus-within:border-ink">
@@ -251,9 +433,14 @@ export default function PersonalDaySheet({ date, entries, onUpsert, onDelete, on
             aria-label="Ghi chú và số tiền"
             autoComplete="off"
             enterKeyHint="done"
-            placeholder={draft.kind === "thu" ? "Gõ: lương 15000" : "Gõ: ăn trưa 50"}
+            placeholder={
+              draft.kind === "thu" ? "Gõ: lương 15000" : draft.kind === "chuyen" ? "Gõ: rút ATM 500" : "Gõ: ăn trưa 45"
+            }
             value={draft.line}
-            onChange={(e) => setDraft({ ...draft, line: e.target.value })}
+            onChange={(e) => {
+              setPicker(null);
+              setDraft({ ...draft, line: e.target.value });
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();

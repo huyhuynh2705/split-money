@@ -3,12 +3,16 @@ import Icon from "../components/Icon";
 import Menu, { type MenuItem } from "../components/Menu";
 import { formatVND } from "../features/balances/settlement";
 import MonthCalendar from "../features/calendar/MonthCalendar";
-import { formatDateISO, parseDate } from "../features/expenses/week";
+import { formatDateISO, formatDayTitle, parseDate } from "../features/expenses/week";
+import AccountsSheet from "../features/personal/AccountsSheet";
+import { checkpointPos, checkpointResults, endOfDayPos, expectedAt } from "../features/personal/balances";
+import CheckpointSheet, { diffLabel } from "../features/personal/CheckpointSheet";
+import Onboarding from "../features/personal/Onboarding";
 import PersonalDaySheet from "../features/personal/PersonalDaySheet";
 import ConflictSheet from "../features/sync/ConflictSheet";
 import { syncStatusText, TONE_DOT, type SyncInfo } from "../features/sync/status";
 import { downloadAppData } from "../lib/storage";
-import type { Entry, PersonalData } from "../types";
+import type { Checkpoint, Entry, PersonalData } from "../types";
 
 type Props = {
   data: PersonalData;
@@ -41,6 +45,9 @@ export default function PersonalDashboard({
     return { y: d.getFullYear(), m: d.getMonth() };
   });
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [showAccounts, setShowAccounts] = useState(false);
+  // undefined = closed, null = new checkpoint.
+  const [checkpointSheet, setCheckpointSheet] = useState<Checkpoint | null | undefined>(undefined);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -57,11 +64,35 @@ export default function PersonalDashboard({
   const monthChi = sumMonth(spending);
   const monthThu = sumMonth(income);
   const remaining = monthThu - monthChi;
+  const markedDays = useMemo(() => new Set(data.checkpoints.map((c) => c.date)), [data.checkpoints]);
+  const results = useMemo(() => checkpointResults(data), [data]);
+  const balances = useMemo(
+    () =>
+      data.accounts
+        .map((a) => ({ account: a, expected: expectedAt(data, a.id, endOfDayPos(today)) }))
+        .filter((r) => !r.account.hidden || (r.expected ?? 0) !== 0),
+    [data, today],
+  );
+  const totalExpected = balances.reduce((s, r) => s + (r.expected ?? 0), 0);
 
-  const upsertEntry = (e: Entry) => {
-    const exists = data.entries.some((x) => x.id === e.id);
-    const next = exists ? data.entries.map((x) => (x.id === e.id ? e : x)) : [...data.entries, e];
-    setData({ ...data, entries: next });
+  const addEntries = (list: Entry[]) => setData({ ...data, entries: [...data.entries, ...list] });
+
+  const updateEntry = (e: Entry) => setData({ ...data, entries: data.entries.map((x) => (x.id === e.id ? e : x)) });
+
+  // A checkpoint at the same date + time of day as another is merged into it.
+  const saveCheckpoint = (cp: Checkpoint) => {
+    const pos = checkpointPos(cp);
+    const same = data.checkpoints.find((c) => c.id !== cp.id && checkpointPos(c) === pos);
+    const merged = same ? { ...cp, id: same.id, balances: { ...same.balances, ...cp.balances } } : cp;
+    const rest = data.checkpoints.filter((c) => c.id !== cp.id && c !== same);
+    setData({ ...data, checkpoints: [...rest, merged] });
+    setCheckpointSheet(undefined);
+    notify("Đã lưu mốc số dư");
+  };
+
+  const deleteCheckpoint = (id: string) => {
+    setData({ ...data, checkpoints: data.checkpoints.filter((c) => c.id !== id) });
+    setCheckpointSheet(undefined);
   };
 
   const deleteEntry = (id: string) => {
@@ -85,6 +116,16 @@ export default function PersonalDashboard({
   };
 
   const status = syncStatusText(sync);
+
+  if (data.accounts.length === 0) {
+    return (
+      <Onboarding
+        today={today}
+        onDone={(accounts, checkpoint) => setData({ ...data, accounts, checkpoints: [...data.checkpoints, checkpoint] })}
+        onLogout={onLogout}
+      />
+    );
+  }
 
   const menuItems: MenuItem[] = [
     { icon: "refresh", label: "Đồng bộ ngay", onClick: () => void onSyncNow() },
@@ -147,7 +188,7 @@ export default function PersonalDashboard({
             Chi <b className="num font-semibold text-acc">{formatVND(monthChi)}</b>
           </span>
           <span>
-            Còn lại{" "}
+            Chênh lệch{" "}
             <b className={`num font-semibold ${remaining < 0 ? "text-acc" : "text-ink"}`}>{formatVND(remaining)}</b>
           </span>
         </div>
@@ -160,22 +201,107 @@ export default function PersonalDashboard({
             selectedDate={selectedDay}
             expenses={spending}
             incomes={income}
+            markedDays={markedDays}
             doneWeeks={NO_WEEKS}
             onPickDay={setSelectedDay}
           />
         </div>
-        <p className="mx-3 mt-2 text-xs text-mut">Chạm ngày để ghi thu chi · đỏ là chi, xanh là thu</p>
+        <p className="mx-3 mt-2 text-xs text-mut">Chạm ngày để ghi thu chi · đỏ là chi, xanh là thu · chấm vàng là mốc số dư</p>
+
+        <section className="px-[18px] pt-[26px]">
+          <div className="flex items-center justify-between">
+            <h2 className="font-serif text-[21px] font-semibold">Tiền đang có</h2>
+            <button
+              type="button"
+              onClick={() => setShowAccounts(true)}
+              className="h-10 rounded-full border border-line px-3.5 text-sm font-medium"
+            >
+              Khoản tiền
+            </button>
+          </div>
+          <p className="mt-0.5 text-[13px] text-mut">Dự kiến đến hết hôm nay: mốc gần nhất cộng các khoản đã ghi.</p>
+          <div className="num mt-2 font-serif text-[34px] font-semibold leading-none">{formatVND(totalExpected)}</div>
+          <ul className="mt-3 border-t border-line">
+            {balances.map(({ account, expected }) => (
+              <li key={account.id} className="flex items-center justify-between border-b border-line py-2.5 text-[15px]">
+                <span className={account.hidden ? "text-mut" : ""}>
+                  {account.name}
+                  {account.hidden && <span className="text-[12.5px]"> · đã ẩn</span>}
+                </span>
+                <span className={`num font-medium ${expected !== null && expected < 0 ? "text-acc" : ""}`}>
+                  {expected === null ? "—" : formatVND(expected)}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <button
+            type="button"
+            onClick={() => setCheckpointSheet(null)}
+            className="mt-3 h-[50px] w-full rounded-xl bg-ink font-semibold text-paper"
+          >
+            Nhập số dư thực tế
+          </button>
+        </section>
+
+        <section className="px-[18px] pt-[26px]">
+          <h2 className="font-serif text-[21px] font-semibold">Các mốc</h2>
+          <p className="mb-1 mt-0.5 text-[13px] text-mut">
+            So với mốc trước: thiếu là đã tiêu mà chưa ghi, dư là có thu chưa ghi.
+          </p>
+          <ul>
+            {results.map(({ checkpoint, total, missing }) => {
+              const label = missing === null ? null : diffLabel(missing);
+              return (
+                <li key={checkpoint.id}>
+                  <button
+                    type="button"
+                    onClick={() => setCheckpointSheet(checkpoint)}
+                    className="flex w-full items-center gap-3 border-b border-line py-3 text-left"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[15px] font-medium">{formatDayTitle(checkpoint.date)}</div>
+                      <div className="mt-0.5 text-[12.5px] text-mut">
+                        {checkpoint.at === "start" ? "Đầu ngày" : "Cuối ngày"} ·{" "}
+                        <span className="num">{formatVND(total)}</span>
+                      </div>
+                    </div>
+                    <span className={`num text-sm font-semibold ${label ? label.tone : "text-mut"}`}>
+                      {label ? label.text : "Mốc đầu"}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       </div>
 
       {selectedDay && (
         <PersonalDaySheet
           date={selectedDay}
           entries={data.entries}
-          onUpsert={upsertEntry}
+          accounts={data.accounts}
+          onAdd={addEntries}
+          onUpdate={updateEntry}
           onDelete={deleteEntry}
           onShiftDay={shiftDay}
           onClose={() => setSelectedDay(null)}
           notify={notify}
+        />
+      )}
+
+      {showAccounts && (
+        <AccountsSheet data={data} today={today} onUpdate={setData} onClose={() => setShowAccounts(false)} />
+      )}
+
+      {checkpointSheet !== undefined && (
+        <CheckpointSheet
+          data={data}
+          editing={checkpointSheet}
+          today={today}
+          onSave={saveCheckpoint}
+          onDelete={deleteCheckpoint}
+          onClose={() => setCheckpointSheet(undefined)}
         />
       )}
 

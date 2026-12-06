@@ -156,7 +156,7 @@ export default function App() {
 
   const createPersonal = useCallback(
     async (key: string) => {
-      const result = await personal.createGroup(key, { entries: [] });
+      const result = await personal.createGroup(key, { entries: [], accounts: [], checkpoints: [] });
       if (result.ok) savePersonalKey(key);
       return result;
     },

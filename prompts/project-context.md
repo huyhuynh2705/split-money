@@ -57,8 +57,13 @@ src/
     members/
       MembersModal.tsx              // sheet CRUD danh sách thành viên
     personal/
-      ledger.ts                     // parsePersonalData, PERSONAL_STORE, personalKey (SHA-256), get/save/clearPersonalKey
-      PersonalDaySheet.tsx          // sheet 1 ngày của sổ cá nhân: nút Chi|Thu + nhập nhanh "ăn trưa 50"
+      ledger.ts                     // parsePersonalData, PERSONAL_STORE, personalKey (SHA-256), get/save/clearPersonalKey, get/saveLastAccount
+      balances.ts                   // checkpointPos, expectedAt (số dư dự kiến), checkpointResults (thiếu/dư từng mốc)
+      PersonalDaySheet.tsx          // sheet 1 ngày: Chi|Thu|Chuyển, chọn khoản tiền, "Nhiều ngày" (DayPicker), nhập nhanh
+      DayPicker.tsx                 // lịch tháng nhỏ chọn nhiều ngày
+      Onboarding.tsx                // "Bạn đang có bao nhiêu tiền?" — bắt buộc khi sổ chưa có khoản tiền nào
+      CheckpointSheet.tsx           // nhập / sửa / xoá mốc số dư thực tế (đầu/cuối ngày), hiện dự kiến + thiếu/dư trực tiếp
+      AccountsSheet.tsx             // thêm / đổi tên / ẩn / xoá khoản tiền
     sync/
       api.ts                        // BlobStore<T> (GROUP_STORE), fetchGroup / pushGroup / pushWithRetry / GROUP_CODE_RE
       status.ts                     // syncStatusText, TONE_DOT, SyncInfo (dùng chung 2 dashboard)
@@ -100,8 +105,10 @@ type AppData = {
 type Balance = { person: string; amount: number }; // >0 nên nhận, <0 phải trả
 
 // Sổ cá nhân — schema riêng, không dùng chung AppData
-type Entry = { id: string; date: string; kind: "chi" | "thu"; amount: number; note: string };
-type PersonalData = { entries: Entry[] };
+type Entry = { id; date; kind: "chi" | "thu" | "chuyen"; amount; note; accountId: string; toAccountId?: string };
+type Account = { id: string; name: string; hidden?: boolean };
+type Checkpoint = { id; date; at: "start" | "end"; balances: Record<accountId, number> }; // số dư thực tế
+type PersonalData = { entries: Entry[]; accounts: Account[]; checkpoints: Checkpoint[] };
 type Settlement = { from: string; to: string; amount: number };
 ```
 
@@ -151,7 +158,7 @@ Một function duy nhất, route theo method:
 
 **`identity.ts`**: per-group — key `split-money:identity:<groupCode>` ở localStorage, giá trị JSON `{ member, entryMode }` (`entryMode`: `"quick" | "form"`, cách nhập user chọn). Bản cũ lưu chuỗi tên trần → vẫn đọc được (chỉ coi là JSON khi parse ra object có `member`).
 
-**localStorage keys** (ngoài identity): `split-money:personal` = hash sổ cá nhân đang đăng nhập (user đồng ý "nhớ trên máy", xoá khi Đăng xuất); `split-money:welcome-tab` = tab Cá nhân/Nhóm chọn gần nhất.
+**localStorage keys** (ngoài identity): `split-money:personal` = hash sổ cá nhân đang đăng nhập (user đồng ý "nhớ trên máy", xoá khi Đăng xuất); `split-money:welcome-tab` = tab Cá nhân/Nhóm chọn gần nhất; `split-money:personal-last-account` = khoản tiền dùng lần trước.
 
 ### Bootstrap flow (`App.tsx`)
 1. Đọc `?group=<code>` từ URL khi mount. Nếu có → `sync.joinGroup(invite)` (bootstrapping spinner). Nếu không có mà localStorage có `split-money:personal` → `personal.joinGroup(key)`; `not_found` thì xoá key, lỗi mạng thì giữ key để reload thử lại. Link mời luôn ưu tiên hơn sổ cá nhân đã nhớ.
@@ -194,7 +201,9 @@ Một function duy nhất, route theo method:
 
 - **Không có persistent localStorage cho `data`**: cũ có nhưng đã bỏ. Chỉ còn `split-money:identity:<code>` cho danh tính. Reload mất tab → load lại từ blob qua `?group=`.
 - **Welcome**: trang `/` có switch **Cá nhân | Nhóm**. Cá nhân: Đăng nhập (1 ô mật khẩu) + Tạo sổ (mật khẩu + nhập lại). Nhóm: nút Tạo nhóm → trang thành viên (không cần mật khẩu) + Vào nhóm bằng mã/link. Link mời `?group=` vào thẳng nhóm.
-- **Sổ cá nhân**: không có thành viên, người chi/chia, ai trả ai, số dư, chốt tuần, link mời. Lịch dùng chung `MonthCalendar` với prop `incomes` (dòng thu xanh dưới dòng chi đỏ; cột tuần không bấm được khi không truyền `onPickWeek`). Chỉ có kiểu Nhập nhanh, nút Chi|Thu (mặc định Chi, giữ loại vừa chọn cho khoản tiếp theo).
+- **Sổ cá nhân**: không có thành viên, người chi/chia, ai trả ai, chốt tuần, link mời. Lịch dùng chung `MonthCalendar` với prop `incomes` (dòng thu xanh dưới dòng chi đỏ; cột tuần không bấm được khi không truyền `onPickWeek`) và `markedDays` (chấm vàng = ngày có mốc số dư). Chỉ có kiểu Nhập nhanh; loại Chi|Thu|Chuyển (giữ loại vừa chọn cho khoản tiếp theo). Đầu trang: Thu · Chi · Chênh lệch của tháng (không tính Chuyển).
+- **Theo dõi tiền đang có**: mỗi khoản thu/chi gắn 1 khoản tiền (`accountId`), Chuyển có thêm `toAccountId`. Thứ tự trong ngày: mốc "đầu ngày" < các khoản của ngày < mốc "cuối ngày" (`checkpointPos`). Dự kiến của 1 khoản tại vị trí P = mốc gần nhất trước P có khoản đó + các khoản ở giữa. Thiếu của 1 mốc = Σ(dự kiến − thực tế) trên các khoản có mốc trước; > 0 là "Thiếu", < 0 là "Dư". Mốc trùng ngày + đầu/cuối thì gộp. Mốc tạo lúc onboarding và lúc thêm khoản (có nhập số dư) là đầu ngày hôm nay. Khoản tiền đã có giao dịch hoặc mốc chỉ ẩn được. Khoản mặc định khi nhập = khoản dùng lần trước (localStorage `split-money:personal-last-account`). Dữ liệu cũ (khoản chưa gắn khoản tiền) không migrate — user tạo sổ mới.
+- **Nhiều ngày**: chỉ khi thêm mới; tạo 1 `Entry` độc lập cho mỗi ngày chọn. Đổi ngày bằng ‹ › giữ nguyên tập ngày nếu đã chọn > 1 ngày.
 - **Polling 5s** (`POLL_INTERVAL_MS` trong `useGroupSync.ts`) — không phải 15s như prompt gốc. Đã giảm xuống cho responsiveness.
 - **Push debounce 800ms** — sửa nhanh nhiều lần chỉ tốn 1 PUT cuối.
 - **`parseAppData`** ở `lib/storage.ts` migrate cả format legacy Python (key `"Tuần X (DD/MM/YYYY)"`, day label tiếng Việt) → schema mới. Khi sửa schema phải cập nhật cả nhánh legacy.
@@ -216,7 +225,8 @@ Một function duy nhất, route theo method:
 | Thêm action sync mới | `features/sync/api.ts` + `useGroupSync.ts` + UI ở `Dashboard.tsx` |
 | Đổi UX header / menu | `Dashboard.tsx` (menu đã được consolidate vào 1 dropdown duy nhất) |
 | Đổi UX welcome / đăng nhập cá nhân | `WelcomeScreen.tsx`, `App.tsx` (bootstrap flow), `features/personal/ledger.ts` |
-| Sửa sổ cá nhân | `screens/PersonalDashboard.tsx`, `features/personal/*`, `types.ts` (`Entry`), `MonthCalendar.tsx` (`incomes`) |
+| Sửa sổ cá nhân | `screens/PersonalDashboard.tsx`, `features/personal/*`, `types.ts` (`Entry`, `Account`, `Checkpoint`), `MonthCalendar.tsx` (`incomes`, `markedDays`) |
+| Sửa cách tính dự kiến / thiếu | `features/personal/balances.ts` |
 | Sửa backend behavior | `netlify/functions/data.ts` — nhớ sync regex/contract với `features/sync/api.ts` |
 | Thêm migration data cũ | `lib/storage.ts` `convertLegacy` |
 
@@ -226,7 +236,7 @@ Một function duy nhất, route theo method:
 - Không thêm state library hay routing library.
 - Không đổi sang i18n framework — copy hardcode tiếng Việt.
 - Không thêm authentication thật (mã nhóm = passphrase là design choice).
-- Không lưu lại localStorage cho `data` (cả nhóm lẫn sổ cá nhân) — đã bỏ chủ ý. Tuỳ chọn UI theo nhóm thì gộp vào identity record, không tạo key mới. Ngoại lệ đã được duyệt: `split-money:personal`, `split-money:welcome-tab`.
+- Không lưu lại localStorage cho `data` (cả nhóm lẫn sổ cá nhân) — đã bỏ chủ ý. Tuỳ chọn UI theo nhóm thì gộp vào identity record, không tạo key mới. Ngoại lệ đã được duyệt: `split-money:personal`, `split-money:welcome-tab`, `split-money:personal-last-account`.
 - Không tạo file `.md` document mới trừ khi user bảo. Folder `prompts/` chỉ chứa file context cho Claude.
 - Không add comment giải thích WHAT — chỉ WHY khi non-obvious.
 
